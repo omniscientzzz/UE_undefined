@@ -41,13 +41,133 @@ local configuration = {
     ['bypass_enabled'] = true; -- DO not disable
 };
 
+local Bypass = {
+    Enabled = true,
+    AimSmoothness = 15,
+    VisibleOnly = true,
+    TeamCheck = true,
+};
+
 local variables = {
     ['report'] = nil;
     ['original'] = nil;
     ['installed'] = false;
     ['running'] = false;
     ['blocked_reports'] = 0;
+    ['unloaded'] = false;
+    ['layer3_installed'] = false;
+    ['direct_fs_hooked'] = false;
+    ['restorers'] = {};
 };
+
+local function add_restorer(fn)
+    if type(fn) == 'function' then
+        table.insert(variables['restorers'], fn);
+    end;
+end;
+
+local genv = (type(getgenv) == 'function' and getgenv()) or getfenv();
+local checkcaller_ = type(checkcaller) == 'function' and checkcaller or nil;
+local newcclosure_ = type(newcclosure) == 'function' and newcclosure or function(f) return f end;
+local setreadonly_ = type(setreadonly) == 'function' and setreadonly or function() end;
+local getnamecallmethod_ = type(getnamecallmethod) == 'function' and getnamecallmethod or function() return '' end;
+local getrawmetatable_ = type(getrawmetatable) == 'function' and getrawmetatable or getmetatable;
+local isexec_ = type(isexecutorclosure) == 'function' and isexecutorclosure or function() return false end;
+local original_debug_info = debug and debug.info;
+
+local blocked_sources = {
+    "LocalScript3", "MiscellaneousController", "ClientFighter", "Root",
+    "CameraController", "ReplicatedController", "Camera", "out.lua",
+    "CameraSecurity", "AnalyticsPipelineController"
+};
+
+local ac_report_sources = {
+    "LocalScript3", "MiscellaneousController", "CameraSecurity", "AnalyticsPipelineController"
+};
+
+local function is_anticheat(max_level)
+    if type(original_debug_info) ~= 'function' then return false end;
+    max_level = max_level or 5;
+    for i = 2, max_level do
+        local info = original_debug_info(i, "s");
+        if not info then break end;
+        for _, src in ipairs(blocked_sources) do
+            if string.find(info, src, 1, true) then
+                return true;
+            end;
+        end;
+    end;
+    return false;
+end;
+
+local function is_ac_reporter(max_level)
+    if type(original_debug_info) ~= 'function' then return false end;
+    max_level = max_level or 25;
+    for i = 2, max_level do
+        local info = original_debug_info(i, "s");
+        if not info then break end;
+        for _, src in ipairs(ac_report_sources) do
+            if string.find(info, src, 1, true) then
+                return true;
+            end;
+        end;
+    end;
+    return false;
+end;
+
+local function is_game_caller()
+    return checkcaller_ == nil or not checkcaller_();
+end;
+
+-- full 86-name list matching the AC's LocalScript3 sweep (observed 2026-12-13, 3.2 Hz)
+local exec_funcs = {
+    "getgenv","hookfunction","hookmetamethod","getrawmetatable","setreadonly","islclosure",
+    "checkcaller","getnamecallmethod","setnamecallmethod","newcclosure","getconnections",
+    "getloadedmodules","getsenv","getreg","getgc","debug_getupvalues","identifyexecutor",
+    "getexecutorname","request","syn","fluxus","clonereference","getcallingscript",
+    "replicatesignal","getscriptbytecode","firesignal","getrenv","setrawmetatable","getproto",
+    "getprotos","getupvalues","setupvalue","getconstants","setconstant","getstack","getinstances",
+    "getnilinstances","gethui","getcustomasset","readfile","writefile","listfiles","decompile",
+    "getscriptclosure","getscripthash","isexecutorclosure","iscclosure","isourclosure",
+    "getthreadidentity","setthreadidentity","sethiddenproperty","gethiddenproperty","getactors",
+    "saveinstance","getrunningscripts","firetouchinterest","fireproximityprompt",
+    "fireclickdetector","setclipboard","setfpscap","getcallbackvalue","clonefunction","cloneref",
+    "getfunctionhash","dumpstring","comparefunctions","replaceclosure","restorefunction",
+    "queueonteleport","queue_on_teleport","protectgui","unprotectgui","loadstring",
+    "getrendersteppedlist","crypt","WebSocket","Drawing","getscripts","getmodules","getcallstack",
+    "compareinstances","isnetworkowner","getmenv","getscriptfunction","getallthreads","run_on_actor",
+    "getupvalue","getconstants","getproto","getstack",
+};
+-- loadstring is a real Roblox global; removing it would break the game
+local exec_whitelist = { loadstring = true };
+local hidden_exec_map = {};
+for _, name in ipairs(exec_funcs) do
+    if rawget(genv, name) ~= nil then
+        hidden_exec_map[name] = true;
+    end;
+end;
+
+-- Layer 0: purge executor globals from the game environment (counters the 3.2 Hz sweep)
+local getrenv_ = type(getrenv) == 'function' and getrenv or nil;
+if getrenv_ then
+    pcall(function()
+        local renv = getrenv_();
+        local rG = rawget(renv, '_G');
+        local rshared = rawget(renv, 'shared');
+        local targets = { renv };
+        if type(rG) == 'table' and rG ~= renv then targets[#targets + 1] = rG end;
+        if type(rshared) == 'table' then targets[#targets + 1] = rshared end;
+
+        for _, tbl in ipairs(targets) do
+            pcall(setreadonly_, tbl, false);
+            for _, name in ipairs(exec_funcs) do
+                if rawget(tbl, name) ~= nil and not exec_whitelist[name] then
+                    pcall(rawset, tbl, name, nil);
+                end;
+            end;
+        end;
+    end);
+end;
 
 funcs = {};
 
@@ -109,7 +229,7 @@ funcs.gate.route = function(self, ...)
     if not configuration['block_reports'] then
         return false;
     end;
-    if not funcs.shape.is_report(...) then
+    if not funcs.shape.is_report(...) and not (is_game_caller() and is_ac_reporter(10)) then
         return false;
     end;
     variables['blocked_reports'] += 1;
@@ -122,7 +242,7 @@ funcs.hook.install = function()
     if not configuration['bypass_enabled'] then
         return false;
     end;
-    local metatable = getrawmetatable(game);
+    local metatable = getrawmetatable_(game);
     if metatable == nil then
         return false;
     end;
@@ -134,18 +254,42 @@ funcs.hook.install = function()
     variables['original'] = original;
     variables['report'] = funcs.shape.resolve_report();
 
+    local rawPlayers = services.Players;
+    local localPlayer = rawPlayers and rawPlayers.LocalPlayer;
+
     local function namecall(self, ...)
-        if getnamecallmethod() == 'FireServer' then
+        local method = getnamecallmethod_();
+        if method == 'FireServer' then
             if funcs.gate.route(self, ...) then
                 return;
+            end;
+        elseif Bypass.Enabled then
+            if method == 'Kick' and (is_game_caller() or (localPlayer ~= nil and self == localPlayer)) then
+                return;
+            end;
+            if method == 'PreloadAsync' and is_game_caller() and is_anticheat(5) then
+                return;
+            end;
+            if method == 'PivotTo' and is_game_caller() then
+                local lp = localPlayer or (rawPlayers and rawPlayers.LocalPlayer);
+                local char = lp and lp.Character;
+                if char and self == char then
+                    local cf = select(1, ...);
+                    if typeof(cf) == 'CFrame' then
+                        local currentPos = char:GetPivot().Position;
+                        if (currentPos - cf.Position).Magnitude > 50 then
+                            return nil;
+                        end;
+                    end;
+                end;
             end;
         end;
         return original(self, ...);
     end;
 
-    setreadonly(metatable, false);
+    setreadonly_(metatable, false);
     rawset(metatable, '__namecall', namecall);
-    setreadonly(metatable, true);
+    setreadonly_(metatable, true);
     variables['installed'] = true;
     return true;
 end;
@@ -154,11 +298,200 @@ funcs.hook.restore = function()
     if not variables['installed'] then
         return;
     end;
-    local metatable = getrawmetatable(game);
-    setreadonly(metatable, false);
-    rawset(metatable, '__namecall', variables['original']);
-    setreadonly(metatable, true);
+    local metatable = getrawmetatable_(game);
+    if metatable ~= nil then
+        setreadonly_(metatable, false);
+        if type(variables['original']) == 'function' then
+            rawset(metatable, '__namecall', variables['original']);
+        end;
+        setreadonly_(metatable, true);
+    end;
     variables['installed'] = false;
+end;
+
+funcs.layer3 = {};
+funcs.layer3.install = function()
+    if variables['layer3_installed'] then return end;
+    variables['layer3_installed'] = true;
+
+    -- 3a. LPH_CRASH guard
+    pcall(function()
+        if not rawget(genv, 'LPH_CRASH') then
+            rawset(genv, 'LPH_CRASH', function() end);
+        end;
+    end);
+
+    -- 3e. shared.r neutralization
+    pcall(function()
+        local killed_r = false;
+        local function neutralize_shared_r_table(t)
+            local ok, mt = pcall(getrawmetatable_, t);
+            if ok and type(mt) == 'table' then
+                pcall(setreadonly_, mt, false);
+                pcall(function()
+                    mt.__index = function() return function() end end;
+                    mt.__newindex = function() end;
+                    mt.__call = function() end;
+                end);
+                pcall(setreadonly_, mt, true);
+                return true;
+            end;
+            return false;
+        end;
+        local function kill_r()
+            if not (shared and shared.r) then return false end;
+            if neutralize_shared_r_table(shared.r) then
+                killed_r = true;
+                return true;
+            end;
+            return false;
+        end;
+        if not kill_r() then
+            local ok_mt, shared_mt = pcall(getrawmetatable_, shared);
+            if ok_mt and type(shared_mt) == 'table' then
+                pcall(setreadonly_, shared_mt, false);
+                local old_newindex = shared_mt.__newindex;
+                shared_mt.__newindex = function(t, k, v)
+                    if k == 'r' and type(v) == 'table' then
+                        if neutralize_shared_r_table(v) then
+                            killed_r = true;
+                        end;
+                    end;
+                    if type(old_newindex) == 'function' then
+                        return old_newindex(t, k, v);
+                    end;
+                    rawset(t, k, v);
+                end;
+                pcall(setreadonly_, shared_mt, true);
+                add_restorer(function()
+                    pcall(setreadonly_, shared_mt, false);
+                    shared_mt.__newindex = old_newindex;
+                    pcall(setreadonly_, shared_mt, true);
+                end);
+            else
+                task.spawn(function()
+                    while not killed_r and not variables['unloaded'] do
+                        pcall(kill_r);
+                        task.wait(0.5);
+                    end;
+                end);
+            end;
+        end;
+    end);
+
+    -- 3b. Luraph dispatch table restoration (prevents VM integrity check trip)
+    pcall(function()
+        local getgc_ = type(getgc) == 'function' and getgc or nil;
+        local isexec_vm = type(isexecutorclosure) == 'function' and isexecutorclosure or nil;
+        local getupvalues_ = (debug and debug.getupvalues) or (type(getupvalues) == 'function' and getupvalues) or nil;
+        if not getgc_ or not isexec_vm or not getupvalues_ then return end;
+
+        local function is_exec(f)
+            local ok, r = pcall(isexec_vm, f);
+            return ok and r;
+        end;
+
+        local function peel(f, depth)
+            if not is_exec(f) then return f end;
+            if depth > 10 then return nil end;
+            local ok, ups = pcall(getupvalues_, f);
+            if not ok or type(ups) ~= 'table' then return nil end;
+            for _, u in pairs(ups) do
+                if type(u) == 'function' then
+                    local r = peel(u, depth + 1);
+                    if r then return r end;
+                end;
+            end;
+            return nil;
+        end;
+
+        for _, v in ipairs(getgc_(true)) do
+            if type(v) == 'table' then
+                pcall(function()
+                    local short, fns, n = 0, 0, 0;
+                    for k, vv in pairs(v) do
+                        n = n + 1;
+                        if n > 400 then break end;
+                        if type(k) == 'string' and #k <= 2 then short = short + 1 end;
+                        if type(vv) == 'function' then fns = fns + 1 end;
+                    end;
+                    if short >= 40 and fns >= 40 then
+                        pcall(setreadonly_, v, false);
+                        local keys = {};
+                        for k, f in pairs(v) do
+                            if type(f) == 'function' and is_exec(f) then keys[#keys + 1] = k end;
+                        end;
+                        for _, k in ipairs(keys) do
+                            local orig = peel(v[k], 0);
+                            if orig then v[k] = orig end;
+                        end;
+                    end;
+                end);
+            end;
+        end;
+    end);
+
+    -- 3c. CameraSecurity.SecurityDisabled = true & signature scrub
+    pcall(function()
+        local lp = services.Players and services.Players.LocalPlayer;
+        local ps = lp and lp:FindFirstChild('PlayerScripts');
+        local mods = ps and ps:FindFirstChild('Modules');
+        local cs = mods and mods:FindFirstChild('CameraSecurity');
+        if cs then
+            local okC, modC = pcall(require, cs);
+            if okC and type(modC) == 'table' and modC.SecurityDisabled ~= nil then
+                local prevDisabled = modC.SecurityDisabled;
+                modC.SecurityDisabled = true;
+                add_restorer(function()
+                    pcall(function() modC.SecurityDisabled = prevDisabled end);
+                end);
+            end;
+        end;
+        for _, tableName in ipairs({ '_G', 'shared' }) do
+            pcall(function()
+                local target = rawget(genv, tableName);
+                if type(target) == 'table' then
+                    for key, _ in pairs(target) do
+                        local strKey = tostring(key):lower();
+                        if strKey:find('signature', 1, true)
+                            or strKey:find('checksum', 1, true)
+                            or strKey:find('hash', 1, true) then
+                            target[key] = nil;
+                        end;
+                    end;
+                end;
+            end);
+        end;
+    end);
+
+    -- 3g. Raycast ground spoofing part with unload cleanup
+    pcall(function()
+        local existing = workspace:FindFirstChild('ZenithGroundSpoof');
+        if existing then pcall(function() existing:Destroy() end) end;
+
+        local groundPart = Instance.new('Part');
+        groundPart.Name = 'ZenithGroundSpoof';
+        groundPart.Size = Vector3.new(10, 1, 10);
+        groundPart.Transparency = 1;
+        groundPart.CanCollide = false;
+        groundPart.Anchored = true;
+        groundPart.Parent = workspace;
+
+        local hbConn = services.RunService.Heartbeat:Connect(function()
+            if not Bypass.Enabled or variables['unloaded'] then return end;
+            local lp = services.Players and services.Players.LocalPlayer;
+            local char = lp and lp.Character;
+            local root = char and char:FindFirstChild('HumanoidRootPart');
+            if root and groundPart.Parent then
+                groundPart.CFrame = CFrame.new(root.Position - Vector3.new(0, 5, 0));
+            end;
+        end);
+
+        add_restorer(function()
+            pcall(function() hbConn:Disconnect() end);
+            pcall(function() groundPart:Destroy() end);
+        end);
+    end);
 end;
 
 funcs.module = {};
@@ -168,6 +501,9 @@ funcs.module.status = function()
         ['installed'] = variables['installed'];
         ['report_remote'] = variables['report'] ~= nil;
         ['blocked_reports'] = variables['blocked_reports'];
+        ['layer3_installed'] = variables['layer3_installed'] == true;
+        ['direct_fs_hooked'] = variables['direct_fs_hooked'] == true;
+        ['bypass_enabled'] = Bypass.Enabled;
     };
 end;
 
@@ -175,17 +511,26 @@ funcs.module.start = function()
     if variables['running'] then
         return false;
     end;
+    variables['unloaded'] = false;
     if variables['report'] == nil then
         variables['report'] = funcs.shape.resolve_report();
     end;
     funcs.hook.install();
+    funcs.layer3.install();
     variables['running'] = true;
     return true;
 end;
 
 funcs.module.stop = function()
     variables['running'] = false;
+    variables['unloaded'] = true;
+    Bypass.Enabled = false;
     funcs.hook.restore();
+    for i = #variables['restorers'], 1, -1 do
+        pcall(variables['restorers'][i]);
+    end;
+    table.clear(variables['restorers']);
+    variables['layer3_installed'] = false;
 end;
 
 local previous = rawget(getgenv(), '__sentinel');
@@ -197,9 +542,42 @@ rawset(getgenv(), '__sentinel', {
     ['start'] = funcs.module.start;
     ['stop'] = funcs.module.stop;
     ['status'] = funcs.module.status;
+    ['bypass'] = Bypass;
 });
 
 funcs.module.start();
+
+-- canary validation: verify our __namecall hook does not leak line prefixes into error messages
+pcall(function()
+    local canary_targets = {
+        { obj = game,      key = "Kick",      label = "game.Kick" },
+        { obj = workspace, key = "Kick",      label = "workspace.Kick" },
+        { obj = game,      key = "____",      label = "game.____" },
+        { obj = game,      method = "something", label = "game:something()" },
+    };
+    local part = Instance.new("Part");
+    canary_targets[#canary_targets + 1] = { obj = part, key = "Funny", label = "Part.Funny" };
+
+    local tripped = {};
+    for _, t in ipairs(canary_targets) do
+        local ok, err;
+        if t.method then
+            ok, err = pcall(function() return t.obj[t.method](t.obj) end);
+        else
+            ok, err = pcall(function() return t.obj[t.key] end);
+        end;
+        if ok then
+            tripped[#tripped + 1] = t.label .. " (did not raise)";
+        elseif type(err) == 'string' and string.match(err, ":(%d+)[:\r\n]") then
+            tripped[#tripped + 1] = t.label .. " (line prefix leaked)";
+        end;
+    end;
+    part:Destroy();
+
+    if #tripped > 0 then
+        warn("[UE AC] canary tripped: " .. table.concat(tripped, ", "));
+    end;
+end);
 
 end
 
@@ -21100,6 +21478,26 @@ local function directEntry(...)
         sharedSlot1_97.current.Rounding = 0
         sharedSlot1_97.current.Compact = true
         sharedSlot1_94.current(sharedSlot1_95.current, sharedSlot1_96.current, sharedSlot1_97.current)
+        sharedSlot1_95.current = sharedSlot1_93.current
+        sharedSlot1_94.current = sharedSlot1_93.current.AddToggle
+        sharedSlot1_96.current = "exploits_aim_speed"
+        sharedSlot1_97.current = {}
+        sharedSlot1_97.current.Text = "aim speed override"
+        sharedSlot1_97.current.Tooltip = "scales ADS (aim down sights) speed"
+        sharedSlot1_97.current.Default = false
+        sharedSlot1_94.current(sharedSlot1_95.current, sharedSlot1_96.current, sharedSlot1_97.current)
+        sharedSlot1_95.current = sharedSlot1_93.current
+        sharedSlot1_94.current = sharedSlot1_93.current.AddSlider
+        sharedSlot1_96.current = "exploits_aim_speed_value"
+        sharedSlot1_97.current = {}
+        sharedSlot1_97.current.Text = "aim speed"
+        sharedSlot1_97.current.Default = 100
+        sharedSlot1_97.current.Min = 1
+        sharedSlot1_97.current.Max = 500
+        sharedSlot1_97.current.Suffix = "%"
+        sharedSlot1_97.current.Rounding = 0
+        sharedSlot1_97.current.Compact = true
+        sharedSlot1_94.current(sharedSlot1_95.current, sharedSlot1_96.current, sharedSlot1_97.current)
         local exploits_cooldowns = function()
             local env = getfenv()
             local players = game:GetService("Players")
@@ -21141,6 +21539,7 @@ local function directEntry(...)
             end
             local melee_base = {}
             local dash_base = {}
+            local aim_speed_base = {}
             task.spawn(function()
                 while true do
                     task.wait(0.1)
@@ -21152,11 +21551,16 @@ local function directEntry(...)
                         local melee_scale = (tonumber(flag_value("exploits_melee_cooldown_value")) or 35) / 100
                         local dash_on = flag_on("exploits_dash_cooldown")
                         local dash_scale = (tonumber(flag_value("exploits_dash_cooldown_value")) or 35) / 100
+                        local aim_speed_on = flag_on("exploits_aim_speed")
+                        local aim_speed_scale = (tonumber(flag_value("exploits_aim_speed_value")) or 100) / 100
                         if melee_scale > 1 then
                             melee_scale = 1
                         end
                         if dash_scale > 1 then
                             dash_scale = 1
+                        end
+                        if aim_speed_scale < 0.01 then
+                            aim_speed_scale = 0.01
                         end
                         for _, item in ipairs(items) do
                             local info = item.Info
@@ -21172,6 +21576,12 @@ local function directEntry(...)
                                         dash_base[item] = info.DashCooldown
                                     end
                                     info.DashCooldown = dash_on and dash_base[item] * dash_scale or dash_base[item]
+                                end
+                                if type(info.AimSpeed) == "number" then
+                                    if aim_speed_base[item] == nil then
+                                        aim_speed_base[item] = info.AimSpeed
+                                    end
+                                    info.AimSpeed = aim_speed_on and aim_speed_base[item] * aim_speed_scale or aim_speed_base[item]
                                 end
                             end
                         end
