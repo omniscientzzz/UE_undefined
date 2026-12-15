@@ -263,6 +263,14 @@ funcs.hook.install = function()
             if funcs.gate.route(self, ...) then
                 return;
             end;
+            local g = type(getgenv) == 'function' and getgenv() or _G;
+            local meleeHook = type(g) == 'table' and rawget(g, '__UE_MELEE_USE_ITEM') or nil;
+            if type(meleeHook) == 'function' then
+                local modified, a1, a2, a3, a4 = meleeHook(self, ...);
+                if modified then
+                    return original(self, a1, a2, a3, a4);
+                end;
+            end;
         elseif Bypass.Enabled then
             if method == 'Kick' and (is_game_caller() or (localPlayer ~= nil and self == localPlayer)) then
                 return;
@@ -425,6 +433,39 @@ funcs.layer3.install = function()
                             local orig = peel(v[k], 0);
                             if orig then v[k] = orig end;
                         end;
+                    end;
+                end);
+            end;
+        end;
+    end);
+
+    -- 3b-2. Direct RemoteEvent.FireServer hookfunction (catches cached C FireServer calls bypassing __namecall)
+    pcall(function()
+        if type(hookfunction) == 'function' then
+            local tmpRe = Instance.new('RemoteEvent');
+            local rawFs = tmpRe.FireServer;
+            tmpRe:Destroy();
+            if type(rawFs) == 'function' then
+                local oldFs;
+                oldFs = hookfunction(rawFs, newcclosure_(function(self, ...)
+                    if Bypass.Enabled and is_game_caller() and funcs.gate.route(self, ...) then
+                        return;
+                    end;
+                    local g = type(getgenv) == 'function' and getgenv() or _G;
+                    local meleeHook = type(g) == 'table' and rawget(g, '__UE_MELEE_USE_ITEM') or nil;
+                    if type(meleeHook) == 'function' then
+                        local modified, a1, a2, a3, a4 = meleeHook(self, ...);
+                        if modified then
+                            return oldFs(self, a1, a2, a3, a4);
+                        end;
+                    end;
+                    return oldFs(self, ...);
+                end));
+                variables['direct_fs_hooked'] = true;
+                add_restorer(function()
+                    variables['direct_fs_hooked'] = false;
+                    if type(oldFs) == 'function' then
+                        pcall(hookfunction, rawFs, oldFs);
                     end;
                 end);
             end;
@@ -29069,6 +29110,487 @@ if chunk then pcall(chunk) end
         sharedSlot1_94.current = sharedSlot1_93.current.AddLabel
         sharedSlot1_96.current = "<b>{NAME}</b>, <b>{DMG}</b>, <b>{PART}</b>, <b>{WEAPON}</b>"
         sharedSlot1_94.current(sharedSlot1_95.current, sharedSlot1_96.current)
+        do
+            local miscTab = sharedSlot1_90.current.misc
+            local meleeGroup = miscTab:AddLeftGroupbox("melee")
+            meleeGroup:AddToggle("melee_always_backstab", {
+                Text = "always backstab",
+                Default = false,
+            })
+            meleeGroup:AddToggle("melee_counter_stab", {
+                Text = "counter stab",
+                Default = false,
+            })
+            meleeGroup:AddSlider("melee_counter_stab_range", {
+                Text = "counter stab range",
+                Default = 12,
+                Min = 1,
+                Max = 20,
+                Rounding = 0,
+                Compact = true,
+            })
+            meleeGroup:AddToggle("melee_extend_range", {
+                Text = "extend melee range",
+                Default = false,
+            })
+            meleeGroup:AddSlider("melee_extend_range_dist", {
+                Text = "extend range",
+                Default = 20,
+                Min = 5,
+                Max = 20,
+                Rounding = 0,
+                Compact = true,
+            })
+
+            local auraGroup = miscTab:AddRightGroupbox("melee aura")
+            auraGroup:AddToggle("melee_aura_enabled", {
+                Text = "enable melee aura",
+                Default = false,
+            })
+            auraGroup:AddToggle("melee_aura_backstab", {
+                Text = "backstab",
+                Default = true,
+            })
+            auraGroup:AddToggle("melee_aura_quick_melee", {
+                Text = "quick melee",
+                Default = false,
+            })
+            auraGroup:AddToggle("melee_aura_only_knife", {
+                Text = "only knife",
+                Default = false,
+            })
+            auraGroup:AddSlider("melee_aura_distance", {
+                Text = "distance",
+                Default = 20,
+                Min = 1,
+                Max = 25,
+                Rounding = 0,
+                Compact = true,
+            })
+
+            task.spawn(function()
+                local Players = cloneref(game:GetService("Players"))
+                local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+                local RunService = cloneref(game:GetService("RunService"))
+                local lp = Players.LocalPlayer
+                if not lp then return end
+                local ps = lp:WaitForChild("PlayerScripts", 15)
+                if not ps then return end
+
+                local okFc, fc = pcall(require, ps:WaitForChild("Controllers", 15):WaitForChild("FighterController", 15))
+                local okUtil, util = pcall(require, ReplicatedStorage:WaitForChild("Modules", 15):WaitForChild("Utility", 15))
+                local okEnum, enumLib = pcall(require, ReplicatedStorage.Modules:WaitForChild("EnumLibrary", 15))
+                local okRem, repFolder = pcall(function()
+                    return ReplicatedStorage:WaitForChild("Remotes", 15):WaitForChild("Replication", 15):WaitForChild("Fighter", 15)
+                end)
+                if not (okFc and okUtil and okEnum and okRem and fc and util and enumLib and repFolder) then
+                    return
+                end
+                local useItemRemote = cloneref(repFolder:WaitForChild("UseItem", 15))
+                local updateCamRemote = cloneref(repFolder:WaitForChild("UpdateCameraRotation", 15))
+                local jointsMod = nil
+                pcall(function()
+                    jointsMod = require(ps.Modules.ClientReplicatedClasses.ClientFighter.ClientFighterCharacter.Joints)
+                end)
+
+                local myGen = rawget(runtimeEnvironment, "__UEDEOBF_GENERATION")
+                local activeBackstabRot = nil
+                local hooksInstalled = false
+                local jointsOrig = nil
+                local repLoopFn, repUpIdx, repUpOrig = nil, nil, nil
+                local internalSending = false
+
+                local function isAlive()
+                    return rawget(runtimeEnvironment, "__UEDEOBF_GENERATION") == myGen and not runtimeTeardownStarted
+                end
+
+                local function enemyBackstabYaw(fighter, rootPart)
+                    if fighter ~= nil then
+                        local okRot, rot = pcall(function()
+                            if type(fighter.GetCameraRotation) == "function" then
+                                return fighter:GetCameraRotation()
+                            end
+                            local data = fighter.Entity and fighter.Entity.Data or fighter.Data
+                            return data and data.CameraRotation or nil
+                        end)
+                        if okRot and typeof(rot) == "Vector2" and rot ~= Vector2.zero then
+                            return rot.Y
+                        end
+                    end
+                    if rootPart ~= nil then
+                        local okCf, cf = pcall(function() return rootPart.CFrame end)
+                        if okCf and typeof(cf) == "CFrame" then
+                            local lv = cf.LookVector
+                            if math.abs(lv.Y) < 0.98 then
+                                return math.atan2(-lv.X, -lv.Z)
+                            end
+                            local _, yaw = cf:ToOrientation()
+                            return yaw
+                        end
+                    end
+                    return 0
+                end
+
+                local function installViewHooks()
+                    if hooksInstalled then return end
+                    hooksInstalled = true
+                    if type(jointsMod) == "table" and type(rawget(jointsMod, "Update")) == "function" then
+                        jointsOrig = rawget(jointsMod, "Update")
+                        rawset(jointsMod, "Update", function(selfObj, dt, jointState)
+                            if isAlive() and activeBackstabRot ~= nil then
+                                local cfc = rawget(selfObj, "ClientFighterCharacter")
+                                local cf = cfc and rawget(cfc, "ClientFighter") or nil
+                                if cf and rawget(cf, "IsLocalPlayer") == true and type(jointState) == "table" then
+                                    rawset(jointState, "CameraRotationRaw", activeBackstabRot)
+                                end
+                            end
+                            return jointsOrig(selfObj, dt, jointState)
+                        end)
+                    end
+                    local fcMt = getmetatable(fc)
+                    local fcIdx = type(fcMt) == "table" and rawget(fcMt, "__index") or nil
+                    local loopFn = type(fcIdx) == "table" and rawget(fcIdx, "_CameraReplicationLoop") or nil
+                    if type(loopFn) == "function" then
+                        for k, v in pairs(debug.getupvalues(loopFn)) do
+                            if type(v) == "table" then
+                                if type(rawget(v, "EncodeCameraRotation")) == "function" then
+                                    repLoopFn, repUpIdx, repUpOrig = loopFn, k, v
+                                    break
+                                else
+                                    local vm = getmetatable(v)
+                                    local vi = type(vm) == "table" and rawget(vm, "__index") or nil
+                                    if type(vi) == "table" and type(rawget(vi, "EncodeCameraRotation")) == "function" then
+                                        repLoopFn, repUpIdx, repUpOrig = loopFn, k, v
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if repLoopFn and repUpIdx and repUpOrig then
+                            debug.setupvalue(repLoopFn, repUpIdx, setmetatable({
+                                EncodeCameraRotation = function(selfObj, rotArg)
+                                    local rot = typeof(rotArg) == "Vector2" and rotArg or selfObj
+                                    if isAlive() and activeBackstabRot ~= nil then
+                                        pcall(rawset, fc, "_replication_stopped", false)
+                                        return util:EncodeCameraRotation(activeBackstabRot)
+                                    end
+                                    return util:EncodeCameraRotation(rot)
+                                end
+                            }, { __index = repUpOrig }))
+                        end
+                    end
+                end
+
+                local function sendBackstabView(rootPart, fighter, flushNow)
+                    installViewHooks()
+                    local yaw = enemyBackstabYaw(fighter, rootPart)
+                    activeBackstabRot = Vector2.new(0, yaw)
+                    if flushNow then
+                        pcall(function()
+                            updateCamRemote:FireServer(util:EncodeCameraRotation(activeBackstabRot), nil)
+                        end)
+                    end
+                    return yaw
+                end
+
+                local function findClosestEnemy(originPos, maxRange, allowRange)
+                    local myEnv = lp:GetAttribute("EnvironmentID")
+                    local myTeam = lp:GetAttribute("TeamID")
+                    local bestDist = maxRange
+                    local bestRoot, bestFighter = nil, nil
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    if type(p2f) == "table" then
+                        for p, f in pairs(p2f) do
+                            if p ~= lp and (myEnv == nil or p:GetAttribute("EnvironmentID") == myEnv) then
+                                local pTeam = p:GetAttribute("TeamID")
+                                local isEnemy = (myTeam ~= nil and pTeam ~= nil) and (myTeam ~= pTeam) or not (lp.Team ~= nil and p.Team ~= nil and lp.Team == p.Team)
+                                if isEnemy then
+                                    local ch = p.Character
+                                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                                    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                                    if hrp and hum and hum.Health > 0 then
+                                        local d = (hrp.Position - originPos).Magnitude
+                                        if d < bestDist then
+                                            bestDist = d
+                                            bestRoot = hrp
+                                            bestFighter = f
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if bestRoot == nil and allowRange ~= false then
+                        local rf = workspace:FindFirstChild("ShootingRangeEntities")
+                        if rf then
+                            for _, m in ipairs(rf:GetChildren()) do
+                                local hum = m:FindFirstChildOfClass("Humanoid")
+                                local hrp = m:FindFirstChild("HumanoidRootPart")
+                                if hum and hrp and hum.Health > 0 then
+                                    local d = (hrp.Position - originPos).Magnitude
+                                    if d < bestDist then
+                                        bestDist = d
+                                        bestRoot = hrp
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    return bestRoot, bestFighter
+                end
+
+                local function findMeleeItem(myFighter, objId, nameFilter)
+                    if not (myFighter and type(myFighter.Items) == "table") then return nil end
+                    for _, item in pairs(myFighter.Items) do
+                        if item and item.Info and item.Info.Type == "Melee" then
+                            if objId ~= nil then
+                                if item.Data and item.Data.ObjectID == objId then
+                                    return item
+                                end
+                            elseif nameFilter ~= nil then
+                                if item.Name == nameFilter then
+                                    return item
+                                end
+                            else
+                                return item
+                            end
+                        end
+                    end
+                    return nil
+                end
+
+                local function fireMeleeAttack(item, targetRoot, targetHead, isHeavy, yaw)
+                    local targetCf = CFrame.new(targetRoot.Position) * CFrame.fromOrientation(-1.5707963267948966, yaw, 0)
+                    local encCf = util:EncodeCFrame(targetCf)
+                    local encObj = util:EncodeCFrame(CFrame.new(0, 0.1, 0))
+                    local actName = isHeavy and "StartAiming" or "StartShooting"
+                    local animName = isHeavy and "HeavyAttackAnimation1" or "AttackAnimation1"
+                    local okEnumAct, actEnum = pcall(enumLib.ToEnum, enumLib, actName)
+                    local okEnumAnim, animEnum = pcall(enumLib.ToEnum, enumLib, animName)
+                    if not okEnumAct or actEnum == nil then return end
+                    if not okEnumAnim or animEnum == nil then
+                        okEnumAnim, animEnum = pcall(enumLib.ToEnum, enumLib, isHeavy and "HeavyAttack1" or "Attack1")
+                    end
+                    local args = {
+                        ["\1"] = {
+                            ["\0"] = encCf,
+                            ["\1"] = encCf,
+                            ["\2"] = targetHead,
+                            ["\3"] = encObj,
+                        },
+                        ["\2"] = animEnum,
+                    }
+                    internalSending = true
+                    pcall(function()
+                        useItemRemote:FireServer(item.Data.ObjectID, actEnum, args, nil)
+                    end)
+                    internalSending = false
+                end
+
+                rawset(runtimeEnvironment, "__UE_MELEE_USE_ITEM", function(remote, a1, a2, a3, a4)
+                    if not isAlive() or internalSending or remote ~= useItemRemote then
+                        return false
+                    end
+                    local extendOn = Toggles.melee_extend_range and Toggles.melee_extend_range.Value == true
+                    local alwaysBackstab = Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value == true
+                    if not extendOn and not alwaysBackstab then
+                        return false
+                    end
+                    local okAct, actName = pcall(enumLib.FromEnum, enumLib, a2)
+                    if not okAct or (actName ~= "StartShooting" and actName ~= "StartAiming") then
+                        return false
+                    end
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    local item = findMeleeItem(myFighter, a1, nil)
+                    if not item or type(a3) ~= "table" or type(a3["\1"]) ~= "table" then
+                        return false
+                    end
+                    local payload = a3["\1"]
+                    local okDec, startCf = pcall(util.DecodeCFrame, util, payload["\0"])
+                    local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    local searchOrigin = (okDec and typeof(startCf) == "CFrame") and startCf.Position or (myRoot and myRoot.Position)
+                    if not searchOrigin then return false end
+                    local range = extendOn and (Options.melee_extend_range_dist and Options.melee_extend_range_dist.Value or 20) or 12
+                    local targetRoot, targetFighter = findClosestEnemy(searchOrigin, range, true)
+                    if not targetRoot and myRoot then
+                        targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, true)
+                    end
+                    if not targetRoot then
+                        return false
+                    end
+                    local yaw = enemyBackstabYaw(targetFighter, targetRoot)
+                    if alwaysBackstab then
+                        sendBackstabView(targetRoot, targetFighter, true)
+                    end
+                    if extendOn then
+                        local targetCf = CFrame.new(targetRoot.Position) * CFrame.fromOrientation(-1.5707963267948966, yaw, 0)
+                        local encCf = util:EncodeCFrame(targetCf)
+                        payload["\0"] = encCf
+                        payload["\1"] = encCf
+                        local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
+                        payload["\2"] = head
+                        payload["\3"] = util:EncodeCFrame(CFrame.new(0, 0.1, 0))
+                    end
+                    return true, a1, a2, a3, a4
+                end)
+
+                local nextCounterStab, counterWindowUntil, counterNextResend = 0, 0, 0
+                local nextMeleeAura, auraWindowUntil, auraNextResend, nextQuickAura = 0, 0, 0, 0
+                local lastAlwaysViewAt = 0
+
+                local function stepCounterStab()
+                    if not (Toggles.melee_counter_stab and Toggles.melee_counter_stab.Value) then return end
+                    if not (Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value) then return end
+                    local now = os.clock()
+                    local inWindow = now < counterWindowUntil
+                    if inWindow then
+                        if now < counterNextResend then return end
+                    elseif now < nextCounterStab then
+                        return
+                    end
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    local knife = findMeleeItem(myFighter, nil, "Knife")
+                    if not knife or not knife.IsEquipped then return end
+                    local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    if not myRoot then return end
+                    local range = Options.melee_counter_stab_range and Options.melee_counter_stab_range.Value or 12
+                    local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, false)
+                    if not targetRoot then return end
+                    local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
+                    if inWindow then
+                        counterNextResend = now + 1 / 60
+                    else
+                        nextCounterStab = now + 0.8
+                        counterWindowUntil = now + 0.625
+                        counterNextResend = now + 1 / 60
+                    end
+                    local yaw = sendBackstabView(targetRoot, targetFighter, true)
+                    fireMeleeAttack(knife, targetRoot, head, true, yaw)
+                end
+
+                local function stepMeleeAura()
+                    if not (Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value) then return end
+                    local now = os.clock()
+                    local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    if not myRoot then return end
+                    local dist = Options.melee_aura_distance and Options.melee_aura_distance.Value or 20
+                    local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, dist, true)
+                    if not targetRoot then return end
+                    local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    if not myFighter then return end
+                    local onlyKnife = Toggles.melee_aura_only_knife and Toggles.melee_aura_only_knife.Value
+                    local quickMelee = Toggles.melee_aura_quick_melee and Toggles.melee_aura_quick_melee.Value
+                    local doBackstab = Toggles.melee_aura_backstab and Toggles.melee_aura_backstab.Value
+                    local melee = nil
+                    if onlyKnife then
+                        melee = findMeleeItem(myFighter, nil, "Knife")
+                    else
+                        local eq = myFighter.EquippedItem
+                        if eq and eq.Info and eq.Info.Type == "Melee" then
+                            melee = eq
+                        elseif quickMelee then
+                            melee = findMeleeItem(myFighter, nil, nil)
+                        end
+                    end
+                    if not melee then return end
+                    if not melee.IsEquipped then
+                        if not quickMelee or now < nextQuickAura then return end
+                        if type(myFighter.QuickAttack) == "function" then
+                            nextQuickAura = now + 0.65
+                            if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
+                                sendBackstabView(targetRoot, targetFighter, true)
+                            end
+                            pcall(myFighter.QuickAttack, myFighter)
+                        end
+                        return
+                    end
+                    local canHeavy = doBackstab and (melee.Name == "Knife" or melee.Name == "Glast Shard")
+                    if canHeavy then
+                        local inWindow = now < auraWindowUntil
+                        if inWindow then
+                            if now < auraNextResend then return end
+                            auraNextResend = now + 1 / 60
+                        elseif now < nextMeleeAura then
+                            return
+                        else
+                            nextMeleeAura = now + 0.8
+                            auraWindowUntil = now + 0.625
+                            auraNextResend = now + 1 / 60
+                        end
+                        local yaw = sendBackstabView(targetRoot, targetFighter, true)
+                        fireMeleeAttack(melee, targetRoot, head, true, yaw)
+                    else
+                        if now < nextMeleeAura then return end
+                        local cd = (melee.Info and tonumber(melee.Info.AttackCooldown)) or 0.6
+                        nextMeleeAura = now + math.max(cd, 0.35)
+                        local yaw = 0
+                        if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
+                            yaw = sendBackstabView(targetRoot, targetFighter, true)
+                        end
+                        fireMeleeAttack(melee, targetRoot, head, false, yaw)
+                    end
+                end
+
+                local function stepAlwaysBackstab()
+                    if not (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
+                        activeBackstabRot = nil
+                        return
+                    end
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    if not findMeleeItem(myFighter, nil, "Knife") then
+                        activeBackstabRot = nil
+                        return
+                    end
+                    local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    if not myRoot then
+                        activeBackstabRot = nil
+                        return
+                    end
+                    local searchRange = 20
+                    if Toggles.melee_extend_range and Toggles.melee_extend_range.Value and Options.melee_extend_range_dist then
+                        searchRange = math.max(searchRange, Options.melee_extend_range_dist.Value)
+                    end
+                    if Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value and Options.melee_aura_distance then
+                        searchRange = math.max(searchRange, Options.melee_aura_distance.Value)
+                    end
+                    local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, searchRange, true)
+                    if not targetRoot then
+                        activeBackstabRot = nil
+                        return
+                    end
+                    local now = os.clock()
+                    local flushNow = (now - lastAlwaysViewAt) >= 1 / 60
+                    if flushNow then
+                        lastAlwaysViewAt = now
+                    end
+                    sendBackstabView(targetRoot, targetFighter, flushNow)
+                end
+
+                local hbConn = RunService.Heartbeat:Connect(function()
+                    if not isAlive() then
+                        rawset(runtimeEnvironment, "__UE_MELEE_USE_ITEM", nil)
+                        if jointsOrig and type(jointsMod) == "table" then
+                            pcall(rawset, jointsMod, "Update", jointsOrig)
+                            jointsOrig = nil
+                        end
+                        if repLoopFn and repUpIdx and repUpOrig then
+                            pcall(debug.setupvalue, repLoopFn, repUpIdx, repUpOrig)
+                            repLoopFn = nil
+                        end
+                        return
+                    end
+                    pcall(stepAlwaysBackstab)
+                    pcall(stepCounterStab)
+                    pcall(stepMeleeAura)
+                end)
+                runtimeConnections[hbConn] = true
+            end)
+        end
         sharedSlot1_92.current = sharedSlot1_90.current.settings
         sharedSlot1_93.current = sharedSlot1_92.current
         sharedSlot1_92.current = sharedSlot1_92.current.AddLeftTabbox
