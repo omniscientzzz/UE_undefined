@@ -29488,7 +29488,7 @@ if chunk then pcall(chunk) end
                         payload["\3"] = encodeCFrame(CFrame.new(0, 0.1, 0))
                     end
                     return true, a1, a2, a3, a4
-                end)
+                end
 
                 local nextCounterStab, counterWindowUntil, counterNextResend = 0, 0, 0
                 local nextMeleeAura, auraWindowUntil, auraNextResend, nextQuickAura = 0, 0, 0, 0
