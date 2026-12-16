@@ -3,6 +3,9 @@ if not game:IsLoaded() then
     game.Loaded:Wait();
 end;
 
+local ueMeleeUseItemHook = nil;
+local ueMeleeBackstabRot = nil;
+
 do
     local loading_waited = 0;
     while loading_waited < 30 do
@@ -263,10 +266,8 @@ funcs.hook.install = function()
             if funcs.gate.route(self, ...) then
                 return;
             end;
-            local g = type(getgenv) == 'function' and getgenv() or _G;
-            local meleeHook = type(g) == 'table' and rawget(g, '__UE_MELEE_USE_ITEM') or nil;
-            if type(meleeHook) == 'function' then
-                local modified, a1, a2, a3, a4 = meleeHook(self, ...);
+            if type(ueMeleeUseItemHook) == 'function' then
+                local modified, a1, a2, a3, a4 = ueMeleeUseItemHook(self, ...);
                 if modified then
                     return original(self, a1, a2, a3, a4);
                 end;
@@ -451,10 +452,8 @@ funcs.layer3.install = function()
                     if Bypass.Enabled and is_game_caller() and funcs.gate.route(self, ...) then
                         return;
                     end;
-                    local g = type(getgenv) == 'function' and getgenv() or _G;
-                    local meleeHook = type(g) == 'table' and rawget(g, '__UE_MELEE_USE_ITEM') or nil;
-                    if type(meleeHook) == 'function' then
-                        local modified, a1, a2, a3, a4 = meleeHook(self, ...);
+                    if type(ueMeleeUseItemHook) == 'function' then
+                        local modified, a1, a2, a3, a4 = ueMeleeUseItemHook(self, ...);
                         if modified then
                             return oldFs(self, a1, a2, a3, a4);
                         end;
@@ -29168,10 +29167,14 @@ if chunk then pcall(chunk) end
                 Compact = true,
             })
 
-            task.spawn(function()
-                local Players = cloneref(game:GetService("Players"))
-                local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
-                local RunService = cloneref(game:GetService("RunService"))
+            local _task = (type(getfenv) == "function" and getfenv().task) or task
+            _task.spawn(function()
+                local okInit, initErr = pcall(function()
+                local gEnv = (type(getgenv) == "function" and getgenv()) or runtimeEnvironment or _G
+                local _cloneref = (type(getgenv) == "function" and getgenv().cloneref) or cloneref or function(x) return x end
+                local Players = _cloneref(game:GetService("Players"))
+                local ReplicatedStorage = _cloneref(game:GetService("ReplicatedStorage"))
+                local RunService = _cloneref(game:GetService("RunService"))
                 local lp = Players.LocalPlayer
                 if not lp then return end
                 local ps = lp:WaitForChild("PlayerScripts", 15)
@@ -29183,10 +29186,11 @@ if chunk then pcall(chunk) end
                     return ReplicatedStorage:WaitForChild("Remotes", 15):WaitForChild("Replication", 15):WaitForChild("Fighter", 15)
                 end)
                 if not (okFc and okEnum and okRem and fc and enumLib and repFolder) then
+                    warn("[UE Melee Init] missing dep:", okFc, okEnum, okRem)
                     return
                 end
-                local useItemRemote = cloneref(repFolder:WaitForChild("UseItem", 15))
-                local updateCamRemote = cloneref(repFolder:WaitForChild("UpdateCameraRotation", 15))
+                local useItemRemote = _cloneref(repFolder:WaitForChild("UseItem", 15))
+                local updateCamRemote = _cloneref(repFolder:WaitForChild("UpdateCameraRotation", 15))
                 local jointsMod = nil
                 pcall(function()
                     jointsMod = require(ps.Modules.ClientReplicatedClasses.ClientFighter.ClientFighterCharacter.Joints)
@@ -29234,7 +29238,7 @@ if chunk then pcall(chunk) end
                     return type(tbl) == "table" and tbl[val] or nil
                 end
 
-                local myGen = rawget(runtimeEnvironment, "__UEDEOBF_GENERATION")
+                local myGen = runtimeGeneration
                 local activeBackstabRot = nil
                 local hooksInstalled = false
                 local jointsOrig = nil
@@ -29242,7 +29246,7 @@ if chunk then pcall(chunk) end
                 local internalSending = false
 
                 local function isAlive()
-                    return rawget(runtimeEnvironment, "__UEDEOBF_GENERATION") == myGen and not runtimeTeardownStarted
+                    return not runtimeTeardownStarted and runtimeEnvironment.__UEDEOBF_GENERATION == runtimeGeneration
                 end
 
                 local function enemyBackstabYaw(fighter, rootPart)
@@ -29288,12 +29292,16 @@ if chunk then pcall(chunk) end
                             return jointsOrig(selfObj, dt, jointState)
                         end)
                     end
+                    local watched = type(getgenv) == "function" and rawget(getgenv(), "__fe_aa_watched") or nil
                     local fcMt = getmetatable(fc)
                     local fcIdx = type(fcMt) == "table" and rawget(fcMt, "__index") or nil
                     local loopFn = type(fcIdx) == "table" and rawget(fcIdx, "_CameraReplicationLoop") or nil
                     if type(loopFn) == "function" then
                         for k, v in pairs(debug.getupvalues(loopFn)) do
                             if type(v) == "table" then
+                                if type(watched) == "table" and watched[v] ~= nil then
+                                    break
+                                end
                                 if type(rawget(v, "EncodeCameraRotation")) == "function" then
                                     repLoopFn, repUpIdx, repUpOrig = loopFn, k, v
                                     break
@@ -29322,13 +29330,19 @@ if chunk then pcall(chunk) end
                     end
                 end
 
+                local function setBackstabRot(rot)
+                    activeBackstabRot = rot
+                    ueMeleeBackstabRot = rot
+                end
+
                 local function sendBackstabView(rootPart, fighter, flushNow)
                     installViewHooks()
                     local yaw = enemyBackstabYaw(fighter, rootPart)
-                    activeBackstabRot = Vector2.new(0, yaw)
+                    local rot = Vector2.new(0, yaw)
+                    setBackstabRot(rot)
                     if flushNow then
                         pcall(function()
-                            updateCamRemote:FireServer(encodeCamRot(activeBackstabRot), nil)
+                            updateCamRemote:FireServer(encodeCamRot(rot), nil)
                         end)
                     end
                     return yaw
@@ -29425,8 +29439,11 @@ if chunk then pcall(chunk) end
                     internalSending = false
                 end
 
-                rawset(runtimeEnvironment, "__UE_MELEE_USE_ITEM", function(remote, a1, a2, a3, a4)
-                    if not isAlive() or internalSending or remote ~= useItemRemote then
+                ueMeleeUseItemHook = function(remote, a1, a2, a3, a4)
+                    if not isAlive() or internalSending then
+                        return false
+                    end
+                    if remote ~= useItemRemote and not (typeof(remote) == "Instance" and remote.Name == "UseItem") then
                         return false
                     end
                     local extendOn = Toggles.melee_extend_range and Toggles.melee_extend_range.Value == true
@@ -29575,18 +29592,18 @@ if chunk then pcall(chunk) end
 
                 local function stepAlwaysBackstab()
                     if not (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
-                        activeBackstabRot = nil
+                        setBackstabRot(nil)
                         return
                     end
                     local p2f = rawget(fc, "_player_to_fighter")
                     local myFighter = type(p2f) == "table" and p2f[lp] or nil
                     if not findMeleeItem(myFighter, nil, "Knife") then
-                        activeBackstabRot = nil
+                        setBackstabRot(nil)
                         return
                     end
                     local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
                     if not myRoot then
-                        activeBackstabRot = nil
+                        setBackstabRot(nil)
                         return
                     end
                     local searchRange = 20
@@ -29598,20 +29615,52 @@ if chunk then pcall(chunk) end
                     end
                     local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, searchRange, true)
                     if not targetRoot then
-                        activeBackstabRot = nil
+                        setBackstabRot(nil)
                         return
                     end
-                    local now = os.clock()
-                    local flushNow = (now - lastAlwaysViewAt) >= 1 / 60
-                    if flushNow then
-                        lastAlwaysViewAt = now
+                    sendBackstabView(targetRoot, targetFighter, true)
+                end
+
+                local watchedRoots = setmetatable({}, { __mode = "k" })
+                local nextWatchScan = 0
+                local function watchEnemyRoots()
+                    if not (Toggles.melee_counter_stab and Toggles.melee_counter_stab.Value) then return end
+                    if not (Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value) then return end
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    if type(p2f) ~= "table" then return end
+                    for p in pairs(p2f) do
+                        if p ~= lp then
+                            local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                            if hrp and not watchedRoots[hrp] then
+                                watchedRoots[hrp] = true
+                                local c = hrp:GetPropertyChangedSignal("CFrame"):Connect(function()
+                                    if isAlive() then
+                                        pcall(stepCounterStab)
+                                    end
+                                end)
+                                runtimeConnections[c] = true
+                            end
+                        end
                     end
-                    sendBackstabView(targetRoot, targetFighter, flushNow)
+                end
+
+                for _, sig in ipairs({ RunService.PreRender, RunService.PreAnimation, RunService.PreSimulation, RunService.PostSimulation }) do
+                    local sc = sig:Connect(function()
+                        if not isAlive() then return end
+                        local now = os.clock()
+                        if now >= nextWatchScan then
+                            nextWatchScan = now + 0.25
+                            pcall(watchEnemyRoots)
+                        end
+                        pcall(stepCounterStab)
+                    end)
+                    runtimeConnections[sc] = true
                 end
 
                 local hbConn = RunService.Heartbeat:Connect(function()
                     if not isAlive() then
-                        rawset(runtimeEnvironment, "__UE_MELEE_USE_ITEM", nil)
+                        setBackstabRot(nil)
+                        ueMeleeUseItemHook = nil
                         if jointsOrig and type(jointsMod) == "table" then
                             pcall(rawset, jointsMod, "Update", jointsOrig)
                             jointsOrig = nil
@@ -29627,6 +29676,10 @@ if chunk then pcall(chunk) end
                     pcall(stepMeleeAura)
                 end)
                 runtimeConnections[hbConn] = true
+                end)
+                if not okInit then
+                    warn("[UE Melee Init Error]", initErr)
+                end
             end)
         end
         sharedSlot1_92.current = sharedSlot1_90.current.settings
@@ -52517,6 +52570,9 @@ if chunk then pcall(chunk) end
                     do
                         sharedSlot1_136.current = (function(capturedValue1, capturedCell1, capturedValue2, capturedValue3, capturedCell2, capturedValue4, capturedCell3, capturedValue5, capturedValue6)
                             return function(localSlot398_1, localSlot398_2, ...)
+                                if typeof(ueMeleeBackstabRot) == "Vector2" then
+                                    return capturedValue2(capturedValue3, ueMeleeBackstabRot, ...)
+                                end
                                 local localSlot398_4, localSlot398_5, localSlot398_6, localSlot398_7, localSlot398_8, localSlot398_9, localSlot398_10
                                 localSlot398_4 = capturedValue1
                                 localSlot398_4 = localSlot398_4()
