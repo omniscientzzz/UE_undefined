@@ -27,7 +27,593 @@ do
     rawset(getgenv(), '__fe_faster_reload_enabled', false);
 end;
 
+-- AC surface guard (ac_bypass_module.lua, wired by wire_ac_bypass.py). Runs before LxY builds anything:
+-- clears any executor global that leaked into the game env, cleans foreign keys out of the game's shared
+-- table, peels any wrapper left in a Luraph dispatch table, sets SecureMode, then runs the anti-cheat's own
+-- canary judge against this client and logs the verdict. Set getgenv().KiciaACBypass = false to skip it.
+local KQ = (type(getgenv) == "function" and getgenv().KiciaDebug) and print or function() end
+local KH_ACB = nil
+do
+--==========================================================================
+--  LxY / Kicia  -  Rivals anti-cheat surface guard  (ac_bypass_module.lua)
+--
+--  Everything here is built against measurements taken from this build's
+--  running client (place 17625359962 / 117398147513099, 2026-12-13), not
+--  against guesses about what an anti-cheat "usually" does. The client-side
+--  checks that were actually observed:
+--
+--    1. a sweep of 86 executor global names, looked up in the GAME env,
+--       ~3.2 Hz, from ReplicatedFirst.LocalScript3
+--    2. canary reads of members that do not exist - game.Kick,
+--       workspace.Kick, game.____, game:something(), <Part>.Funny.
+--       The judge is NOT the message text: the error is matched against
+--       ":(%d+)[:\r\n]" and must NOT contain a line prefix, i.e. it has to
+--       come from the engine and not from a Lua-level hook.
+--    3. VM self-integrity: a deliberate error inside the Luraph VM, line
+--       numbers pulled out of the traceback (3, 267, 59, 45)
+--    4. SHA-256 fingerprints, ~5 Hz, accumulated in a table (input unknown)
+--    5. SCAN item 104: shared.r must still be the empty table with its
+--       metatable locked
+--    6. two outbound channels that must keep flowing:
+--       ReplicatedStorage.Remotes.Misc.Ping(<int>) and
+--       MaterialService.RemoteEvent("", nil, nil)
+--
+--  What this module does about each is in GUARDS below. What it cannot
+--  decide is marked UNKNOWN and is reported, never claimed.
+--==========================================================================
 
+local ACB = {}
+
+ACB.VERSION = "1.0.0"
+ACB.BUILD_PLACE_IDS = { [17625359962] = "hub", [117398147513099] = "matchmaking",
+                        [71874690745115] = "arcade-tdm", [129604661913557] = "arcade-ffa",
+                        [133215910299950] = "arcade-gungame" }
+
+-- [observed 2026-12-13 | LocalScript3 k70 iterator | ordered 1..86 | verified live]
+ACB.EXECUTOR_NAMES = {
+    "getgenv","hookfunction","hookmetamethod","getrawmetatable","setreadonly","islclosure",
+    "checkcaller","getnamecallmethod","setnamecallmethod","newcclosure","getconnections",
+    "getloadedmodules","getsenv","getreg","getgc","debug_getupvalues","identifyexecutor",
+    "getexecutorname","request","syn","fluxus","clonereference","getcallingscript",
+    "replicatesignal","getscriptbytecode","firesignal","getrenv","setrawmetatable","getproto",
+    "getprotos","getupvalues","setupvalue","getconstants","setconstant","getstack","getinstances",
+    "getnilinstances","gethui","getcustomasset","readfile","writefile","listfiles","decompile",
+    "getscriptclosure","getscripthash","isexecutorclosure","iscclosure","isourclosure",
+    "getthreadidentity","setthreadidentity","sethiddenproperty","gethiddenproperty","getactors",
+    "saveinstance","getrunningscripts","firetouchinterest","fireproximityprompt",
+    "fireclickdetector","setclipboard","setfpscap","getcallbackvalue","clonefunction","cloneref",
+    "getfunctionhash","dumpstring","comparefunctions","replaceclosure","restorefunction",
+    "queueonteleport","queue_on_teleport","protectgui","unprotectgui","loadstring",
+    "getrendersteppedlist","crypt","WebSocket","Drawing","getscripts","getmodules","getcallstack",
+    "compareinstances","isnetworkowner","getmenv","getscriptfunction","getallthreads","run_on_actor",
+}
+
+-- loadstring is a genuine Roblox global. It is on the blacklist but removing it from the game
+-- env would break the game, and its presence is not evidence of an executor.
+ACB.ENV_WHITELIST = { loadstring = true }
+
+-- the seven (eight, see note) Luraph-packed client scripts of this build
+-- [observed 2026-12-13 | LPH magic in bytecode + GC dispatch tables | verified live]
+ACB.PROTECTED = {
+    "ReplicatedFirst.Root",
+    "ReplicatedFirst.LocalScript3",
+    "ReplicatedFirst.LocalScript",      -- 102 dispatch entries, alive in GC, absent from the tree
+    "Controllers.MiscellaneousController",
+    "Modules.ReplicatedController",
+    "ClientFighter",
+    "ClientItem",
+    "Modules.CameraSecurity",           -- packed but never required in this build
+}
+
+ACB.log = {}
+
+local function logf(fmt, ...)
+    local line = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+    table.insert(ACB.log, line)
+    if KQ then KQ("[ACB] " .. line) end
+    return line
+end
+ACB.logf = logf
+
+local function env_fn(name)
+    local f = rawget(getfenv(0), name)
+    if f == nil and getgenv then
+        local ok, g = pcall(getgenv)
+        if ok and type(g) == "table" then f = rawget(g, name) end
+    end
+    return f
+end
+
+local f_getrenv            = env_fn("getrenv")
+local f_getgc              = env_fn("getgc")
+local f_isexecutorclosure  = env_fn("isexecutorclosure")
+local f_iscclosure         = env_fn("iscclosure")
+local f_setreadonly        = env_fn("setreadonly")
+local f_isreadonly         = env_fn("isreadonly")
+local f_getrawmetatable    = env_fn("getrawmetatable")
+local f_getupvalues        = (debug and debug.getupvalues) or env_fn("getupvalues")
+
+ACB.CAPS = {
+    getrenv = f_getrenv ~= nil,
+    getgc = f_getgc ~= nil,
+    isexecutorclosure = f_isexecutorclosure ~= nil,
+    iscclosure = f_iscclosure ~= nil,
+    setreadonly = f_setreadonly ~= nil,
+    getrawmetatable = f_getrawmetatable ~= nil,
+    getupvalues = f_getupvalues ~= nil,
+}
+
+--------------------------------------------------------------------------
+--  1. game-environment hygiene
+--------------------------------------------------------------------------
+-- The sweep reads the GAME environment, which on an isolating executor is a
+-- different table from getgenv(). Measured on Potassium: 1 of 86 visible
+-- (loadstring, a real Roblox global), 0 in _G, 0 in shared. On an executor
+-- that does not isolate, the leaked names are removed here.
+
+function ACB.ScanGameEnv()
+    local out = { renv = {}, _G = {}, shared = {}, checked = 0, available = ACB.CAPS.getrenv }
+    if not ACB.CAPS.getrenv then
+        logf("ScanGameEnv: getrenv unavailable, cannot inspect the game env")
+        return out
+    end
+    local renv = f_getrenv()
+    local rG = rawget(renv, "_G")
+    local rshared = rawget(renv, "shared")
+    for _, n in ipairs(ACB.EXECUTOR_NAMES) do
+        out.checked = out.checked + 1
+        if rawget(renv, n) ~= nil then table.insert(out.renv, n) end
+        if type(rG) == "table" and rawget(rG, n) ~= nil then table.insert(out._G, n) end
+        if type(rshared) == "table" and rawget(rshared, n) ~= nil then table.insert(out.shared, n) end
+    end
+    logf("ScanGameEnv: %d names checked, renv=%d _G=%d shared=%d",
+        out.checked, #out.renv, #out._G, #out.shared)
+    for _, n in ipairs(out.renv) do
+        logf("  renv leak: %s%s", n, ACB.ENV_WHITELIST[n] and "  (whitelisted, real Roblox global)" or "")
+    end
+    for _, n in ipairs(out._G) do logf("  _G leak: %s", n) end
+    for _, n in ipairs(out.shared) do logf("  shared leak: %s", n) end
+    return out
+end
+
+function ACB.PurgeGameEnv()
+    local removed, kept, failed = {}, {}, {}
+    if not ACB.CAPS.getrenv then
+        logf("PurgeGameEnv: getrenv unavailable, nothing done")
+        return { removed = removed, kept = kept, failed = failed }
+    end
+    local renv = f_getrenv()
+    local targets = { renv }
+    local rG = rawget(renv, "_G")
+    local rshared = rawget(renv, "shared")
+    if type(rG) == "table" and rG ~= renv then table.insert(targets, rG) end
+    if type(rshared) == "table" then table.insert(targets, rshared) end
+
+    for _, tbl in ipairs(targets) do
+        if ACB.CAPS.setreadonly then pcall(f_setreadonly, tbl, false) end
+        for _, n in ipairs(ACB.EXECUTOR_NAMES) do
+            if rawget(tbl, n) ~= nil then
+                if ACB.ENV_WHITELIST[n] then
+                    table.insert(kept, n)
+                else
+                    local ok = pcall(rawset, tbl, n, nil)
+                    if ok and rawget(tbl, n) == nil then
+                        table.insert(removed, n)
+                    else
+                        table.insert(failed, n)
+                    end
+                end
+            end
+        end
+    end
+    logf("PurgeGameEnv: removed=%d kept=%d failed=%d", #removed, #kept, #failed)
+    if #removed > 0 then logf("  removed: %s", table.concat(removed, ", ")) end
+    if #failed > 0 then logf("  COULD NOT REMOVE: %s", table.concat(failed, ", ")) end
+    return { removed = removed, kept = kept, failed = failed }
+end
+
+--------------------------------------------------------------------------
+--  2. shared.r tripwire  (SCAN item 104)
+--------------------------------------------------------------------------
+-- Measured: getrenv().shared holds exactly one key, r, whose value is an
+-- empty table with getmetatable(...) == "locked". Writing anything into
+-- shared, replacing r, or unlocking it is what trips item 104.
+
+ACB._shared_baseline = nil
+
+function ACB.SnapshotShared()
+    if not ACB.CAPS.getrenv then return nil end
+    local sh = rawget(f_getrenv(), "shared")
+    if type(sh) ~= "table" then
+        logf("SnapshotShared: game shared is %s, not a table", typeof(sh))
+        return nil
+    end
+    local snap = { keys = {}, r_present = false, r_locked = false, r_empty = true }
+    for k, v in pairs(sh) do
+        table.insert(snap.keys, tostring(k))
+        if k == "r" then
+            snap.r_present = true
+            snap.r_locked = (getmetatable(v) == "locked")
+            if type(v) == "table" then
+                for _ in pairs(v) do snap.r_empty = false break end
+            end
+        end
+    end
+    table.sort(snap.keys)
+    ACB._shared_baseline = snap
+    logf("SnapshotShared: keys={%s} r_present=%s r_locked=%s r_empty=%s",
+        table.concat(snap.keys, ","), tostring(snap.r_present),
+        tostring(snap.r_locked), tostring(snap.r_empty))
+    return snap
+end
+
+function ACB.CleanShared()
+    local cleaned = {}
+    if not ACB.CAPS.getrenv then return cleaned end
+    local sh = rawget(f_getrenv(), "shared")
+    if type(sh) ~= "table" then return cleaned end
+    for k in pairs(sh) do
+        if k ~= "r" then
+            local ok = pcall(rawset, sh, k, nil)
+            if ok then table.insert(cleaned, tostring(k)) end
+        end
+    end
+    if #cleaned > 0 then
+        logf("CleanShared: removed foreign keys: %s", table.concat(cleaned, ", "))
+    else
+        logf("CleanShared: nothing to remove")
+    end
+    return cleaned
+end
+
+--------------------------------------------------------------------------
+--  3. metatable discipline + the canary judge
+--------------------------------------------------------------------------
+-- The canary does not compare the message, it checks the message carries no
+-- "script:line:" prefix - an engine error has none, a Lua-level hook that
+-- raises or re-raises adds one. CanaryTest runs exactly that judge.
+
+function ACB.MetatableState()
+    local st = { index_c = nil, namecall_c = nil, newindex_c = nil, readonly = nil, available = ACB.CAPS.getrawmetatable }
+    if not ACB.CAPS.getrawmetatable then
+        logf("MetatableState: getrawmetatable unavailable")
+        return st
+    end
+    local mt = f_getrawmetatable(game)
+    if ACB.CAPS.iscclosure then
+        local ok1, r1 = pcall(f_iscclosure, rawget(mt, "__index"))
+        local ok2, r2 = pcall(f_iscclosure, rawget(mt, "__namecall"))
+        local ok3, r3 = pcall(f_iscclosure, rawget(mt, "__newindex"))
+        st.index_c = ok1 and r1 or false
+        st.namecall_c = ok2 and r2 or false
+        st.newindex_c = ok3 and r3 or false
+    end
+    if f_isreadonly then
+        local ok, r = pcall(f_isreadonly, mt)
+        st.readonly = ok and r or nil
+    end
+    logf("MetatableState: __index c=%s  __namecall c=%s  __newindex c=%s  readonly=%s",
+        tostring(st.index_c), tostring(st.namecall_c), tostring(st.newindex_c), tostring(st.readonly))
+    if st.index_c == false or st.namecall_c == false or st.newindex_c == false then
+        logf("  WARNING: a metamethod of game is a Lua closure. Something in this session hooked it.")
+    end
+    return st
+end
+
+local function one_canary(obj, key, label, results)
+    local ok, err = pcall(function() return obj[key] end)
+    local prefix = (type(err) == "string") and string.match(err, ":(%d+)[:\r\n]") or nil
+    local pass = (not ok) and prefix == nil
+    table.insert(results, { label = label, raised = not ok, line_prefix = prefix, message = err, pass = pass })
+    logf("  %-22s raised=%-5s line_prefix=%-6s pass=%s", label, tostring(not ok), tostring(prefix), tostring(pass))
+    return pass
+end
+
+local function one_canary_call(obj, method, label, results)
+    local ok, err = pcall(function() return obj[method](obj) end)
+    local prefix = (type(err) == "string") and string.match(err, ":(%d+)[:\r\n]") or nil
+    local pass = (not ok)
+    table.insert(results, { label = label, raised = not ok, line_prefix = prefix, message = err, pass = pass })
+    logf("  %-22s raised=%-5s line_prefix=%-6s pass=%s", label, tostring(not ok), tostring(prefix), tostring(pass))
+    return pass
+end
+
+function ACB.CanaryTest()
+    local results = {}
+    logf("CanaryTest (pass = the read raised and the message carries no line prefix):")
+    local all = true
+    all = one_canary(game, "Kick", "game.Kick", results) and all
+    all = one_canary(workspace, "Kick", "workspace.Kick", results) and all
+    all = one_canary(game, "____", "game.____", results) and all
+    local part = Instance.new("Part")
+    all = one_canary(part, "Funny", "Part.Funny", results) and all
+    part:Destroy()
+    all = one_canary_call(game, "something", "game:something()", results) and all
+    logf("CanaryTest: %s", all and "CLEAN" or "TRIPPED")
+    return all, results
+end
+
+--------------------------------------------------------------------------
+--  4. Luraph VM frame guard
+--------------------------------------------------------------------------
+-- Wrapping an entry of a Luraph dispatch table inserts a Lua frame into the
+-- VM. That shifts the line numbers the VM pulls out of its own traceback
+-- (check 3) and can add a line prefix to errors that pass through it. Any
+-- tool that devirtualises by table-wrapping leaves exactly this trace.
+-- Restoration peels the wrapper's upvalue chain back to the original.
+
+local function is_executor_closure(f)
+    if not ACB.CAPS.isexecutorclosure then return false end
+    local ok, r = pcall(f_isexecutorclosure, f)
+    return ok and r
+end
+
+function ACB.FindDispatchTables()
+    local out = {}
+    if not ACB.CAPS.getgc then
+        logf("FindDispatchTables: getgc unavailable")
+        return out
+    end
+    for _, v in ipairs(f_getgc(true)) do
+        if type(v) == "table" then
+            pcall(function()
+                local short, fns, n = 0, 0, 0
+                for k, vv in pairs(v) do
+                    n = n + 1
+                    if n > 400 then break end
+                    if type(k) == "string" and #k <= 2 then short = short + 1 end
+                    if type(vv) == "function" then fns = fns + 1 end
+                end
+                if short >= 40 and fns >= 40 then table.insert(out, v) end
+            end)
+        end
+    end
+    logf("FindDispatchTables: %d tables", #out)
+    return out
+end
+
+local function peel(f, depth)
+    if not is_executor_closure(f) then return f end
+    if depth > 10 or not ACB.CAPS.getupvalues then return nil end
+    local ok, ups = pcall(f_getupvalues, f)
+    if not ok or type(ups) ~= "table" then return nil end
+    for _, u in pairs(ups) do
+        if type(u) == "function" then
+            local r = peel(u, depth + 1)
+            if r then return r end
+        end
+    end
+    return nil
+end
+
+function ACB.RestoreVM()
+    local tabs = ACB.FindDispatchTables()
+    local wrapped, restored, failed = 0, 0, 0
+    for _, tbl in ipairs(tabs) do
+        if ACB.CAPS.setreadonly then pcall(f_setreadonly, tbl, false) end
+        local keys = {}
+        for k, f in pairs(tbl) do
+            if type(f) == "function" and is_executor_closure(f) then table.insert(keys, k) end
+        end
+        for _, k in ipairs(keys) do
+            wrapped = wrapped + 1
+            local orig = peel(tbl[k], 0)
+            if orig then
+                tbl[k] = orig
+                restored = restored + 1
+            else
+                failed = failed + 1
+                logf("  could not peel dispatch entry %s", tostring(k))
+            end
+        end
+    end
+    logf("RestoreVM: wrapped=%d restored=%d failed=%d", wrapped, restored, failed)
+    return { wrapped = wrapped, restored = restored, failed = failed }
+end
+
+--------------------------------------------------------------------------
+--  5. outbound channel watchdog
+--------------------------------------------------------------------------
+-- Both channels have to keep flowing. Blocking either is a signal in itself:
+-- Ping is jittered 0.9-11 s, MaterialService.RemoteEvent was seen at ~4 s in
+-- one window and silent in another, so a missed-beat threshold is only
+-- meaningful for Ping. Whether the server acts on silence is UNKNOWN.
+
+function ACB.Channels()
+    local RS = game:GetService("ReplicatedStorage")
+    local MS = game:GetService("MaterialService")
+    local ch = {}
+    local remotes = RS:FindFirstChild("Remotes")
+    local misc = remotes and remotes:FindFirstChild("Misc")
+    ch.ping = misc and misc:FindFirstChild("Ping") or nil
+    ch.material = MS:FindFirstChild("RemoteEvent")
+    logf("Channels: Ping=%s MaterialService.RemoteEvent=%s",
+        tostring(ch.ping ~= nil), tostring(ch.material ~= nil))
+    if ACB.CAPS.iscclosure then
+        if ch.ping then
+            local ok, r = pcall(f_iscclosure, ch.ping.FireServer)
+            logf("  Ping.FireServer c-closure=%s", tostring(ok and r))
+            if ok and not r then logf("  WARNING: Ping.FireServer is hooked in this session") end
+        end
+        if ch.material then
+            local ok, r = pcall(f_iscclosure, ch.material.FireServer)
+            logf("  MaterialService.RemoteEvent.FireServer c-closure=%s", tostring(ok and r))
+            if ok and not r then logf("  WARNING: that FireServer is hooked in this session") end
+        end
+    end
+    return ch
+end
+
+ACB._watchdog_running = false
+
+function ACB.WatchChannels(window)
+    if ACB._watchdog_running then return end
+    ACB._watchdog_running = true
+    window = window or 20
+    local ch = ACB.Channels()
+    if not ch.ping then
+        logf("WatchChannels: no Ping remote, watchdog not started")
+        ACB._watchdog_running = false
+        return
+    end
+    local last = os.clock()
+    local conn
+    local hookfunction = env_fn("hookfunction")
+    if not hookfunction then
+        logf("WatchChannels: hookfunction unavailable, cannot time the outbound beats")
+        ACB._watchdog_running = false
+        return
+    end
+    -- the hook only times the beat, it forwards untouched and adds nothing to the payload
+    local original
+    original = hookfunction(ch.ping.FireServer, function(self, ...)
+        if self == ch.ping then last = os.clock() end
+        return original(self, ...)
+    end)
+    task.spawn(function()
+        while ACB._watchdog_running do
+            task.wait(window / 2)
+            local gap = os.clock() - last
+            if gap > window then
+                logf("WatchChannels: Ping silent for %.1fs (jitter observed at 0.9-11s)", gap)
+            end
+        end
+    end)
+    logf("WatchChannels: armed, reporting a Ping gap over %ds", window)
+end
+
+function ACB.StopWatch()
+    ACB._watchdog_running = false
+    logf("WatchChannels: stopped")
+end
+
+--------------------------------------------------------------------------
+--  6. instance exposure
+--------------------------------------------------------------------------
+-- The one LxY artifact that lives where the game can see it is the glass
+-- folder the acrylic blur puts under Workspace.CurrentCamera. LxY already
+-- has the switch for it: getgenv().SecureMode suppresses the blur parts.
+-- Whether the anti-cheat watches workspace descendants is UNKNOWN -
+-- DescendantAdded and ChildRemoved are in ReplicatedFirst.Root's decoded
+-- payload, but no call to either was observed from a protected script.
+
+ACB.KH_WORKSPACE_ARTIFACTS = { "Starlight Blur Elements" }
+
+function ACB.InstanceExposure()
+    local found = {}
+    local cam = workspace.CurrentCamera
+    if cam then
+        for _, name in ipairs(ACB.KH_WORKSPACE_ARTIFACTS) do
+            local inst = cam:FindFirstChild(name)
+            if inst then
+                table.insert(found, { instance = inst, path = inst:GetFullName(),
+                                      children = #inst:GetChildren() })
+            end
+        end
+    end
+    logf("InstanceExposure: %d LxY artifact(s) in game-visible containers", #found)
+    for _, e in ipairs(found) do
+        logf("  %s  (%d children)", e.path, e.children)
+    end
+    if #found > 0 then
+        logf("  set getgenv().SecureMode = true before loading LxY to suppress these")
+    end
+    return found
+end
+
+function ACB.EnableSecureMode()
+    if not getgenv then
+        logf("EnableSecureMode: no getgenv")
+        return false
+    end
+    local ok = pcall(function() getgenv().SecureMode = true end)
+    logf("EnableSecureMode: %s", ok and "set" or "failed")
+    return ok
+end
+
+--------------------------------------------------------------------------
+--  report / apply
+--------------------------------------------------------------------------
+
+function ACB.Scan()
+    table.clear(ACB.log)
+    logf("ac_bypass_module %s  place=%s (%s)  job=%s", ACB.VERSION, tostring(game.PlaceId),
+        ACB.BUILD_PLACE_IDS[game.PlaceId] or "unknown place for this build", tostring(game.JobId))
+    local caps = {}
+    for k, v in pairs(ACB.CAPS) do table.insert(caps, k .. "=" .. tostring(v)) end
+    table.sort(caps)
+    logf("caps: %s", table.concat(caps, " "))
+    local r = {}
+    r.env = ACB.ScanGameEnv()
+    r.shared = ACB.SnapshotShared()
+    r.metatable = ACB.MetatableState()
+    r.canaries_clean, r.canaries = ACB.CanaryTest()
+    r.channels = ACB.Channels()
+    r.instances = ACB.InstanceExposure()
+    local dis = ACB.FindDispatchTables()
+    local foreign = 0
+    for _, tbl in ipairs(dis) do
+        for _, f in pairs(tbl) do
+            if type(f) == "function" and is_executor_closure(f) then foreign = foreign + 1 end
+        end
+    end
+    r.vm_foreign = foreign
+    logf("VM dispatch entries wrapped by this session: %d", foreign)
+    r.clean = (#r.env.renv - #r.env.shared - #r.env._G <= 1)
+        and r.canaries_clean
+        and foreign == 0
+        and (r.shared == nil or (r.shared.r_present and r.shared.r_locked and r.shared.r_empty and #r.shared.keys == 1))
+    logf("VERDICT: %s", r.clean and "no measured client-side check is tripped" or "at least one check is tripped, see above")
+    return r
+end
+
+function ACB.Apply(opts)
+    opts = opts or {}
+    table.clear(ACB.log)
+    logf("ac_bypass_module %s  Apply  place=%s job=%s", ACB.VERSION, tostring(game.PlaceId), tostring(game.JobId))
+    local r = {}
+    r.purge = ACB.PurgeGameEnv()
+    r.cleaned_shared = ACB.CleanShared()
+    r.vm = ACB.RestoreVM()
+    if opts.secure_mode ~= false then ACB.EnableSecureMode() end
+    r.metatable = ACB.MetatableState()
+    r.canaries_clean, r.canaries = ACB.CanaryTest()
+    ACB.SnapshotShared()
+    r.channels = ACB.Channels()
+    -- off by default: WatchChannels hooks Ping.FireServer to time the beat, which makes that method a Lua
+    -- closure for this session. Nothing observed reads it, but it is surface added for timing alone.
+    if opts.watch == true then ACB.WatchChannels(opts.window) end
+    logf("Apply done")
+    return r
+end
+
+function ACB.Report()
+    return table.concat(ACB.log, "\n")
+end
+
+function ACB.WriteReport(path)
+    local writefile = env_fn("writefile")
+    if not writefile then
+        logf("WriteReport: writefile unavailable")
+        return false
+    end
+    path = path or "kh_ac_surface.txt"
+    local ok = pcall(writefile, path, ACB.Report())
+    logf("WriteReport: %s -> %s", path, ok and "written" or "failed")
+    return ok
+end
+    KH_ACB = ACB
+end
+do
+    local enabled = true
+    pcall(function()
+        if getgenv().KiciaACBypass == false then enabled = false end
+    end)
+    if enabled and KH_ACB then
+        pcall(KH_ACB.Apply, { watch = false, secure_mode = true })
+        pcall(KH_ACB.WriteReport, "ue_ac_surface.txt")
+    end
+end
 
 do
 local services = setmetatable({}, {
@@ -5091,6 +5677,7 @@ end
 local function teardownRuntime()
     if runtimeTeardownStarted then return end
     runtimeTeardownStarted = true
+    if KH_ACB then pcall(KH_ACB.StopWatch) end
     disconnectRuntimeCallbacks()
     local library = rawget(runtimeEnvironment, 'Library')
     if type(library) == 'table' and type(library.Unload) == 'function' and not library.Unloaded then
@@ -29124,7 +29711,7 @@ if chunk then pcall(chunk) end
                 Text = "counter stab range",
                 Default = 12,
                 Min = 1,
-                Max = 50,
+                Max = 20,
                 Rounding = 0,
                 Compact = true,
             })
@@ -29136,7 +29723,7 @@ if chunk then pcall(chunk) end
                 Text = "extend range",
                 Default = 20,
                 Min = 5,
-                Max = 50,
+                Max = 20,
                 Rounding = 0,
                 Compact = true,
             })
@@ -29162,7 +29749,7 @@ if chunk then pcall(chunk) end
                 Text = "distance",
                 Default = 20,
                 Min = 1,
-                Max = 50,
+                Max = 25,
                 Rounding = 0,
                 Compact = true,
             })
@@ -29466,7 +30053,7 @@ if chunk then pcall(chunk) end
                     local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
                     local searchOrigin = (typeof(startCf) == "CFrame") and startCf.Position or (myRoot and myRoot.Position)
                     if not searchOrigin then return false end
-                    local range = extendOn and (Options.melee_extend_range_dist and Options.melee_extend_range_dist.Value or 30) or 15
+                    local range = extendOn and (Options.melee_extend_range_dist and Options.melee_extend_range_dist.Value or 20) or 12
                     local targetRoot, targetFighter = findClosestEnemy(searchOrigin, range, true)
                     if not targetRoot and myRoot then
                         targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, true)
@@ -29606,7 +30193,7 @@ if chunk then pcall(chunk) end
                         setBackstabRot(nil)
                         return
                     end
-                    local searchRange = 30
+                    local searchRange = 20
                     if Toggles.melee_extend_range and Toggles.melee_extend_range.Value and Options.melee_extend_range_dist then
                         searchRange = math.max(searchRange, Options.melee_extend_range_dist.Value)
                     end
