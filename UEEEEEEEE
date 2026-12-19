@@ -29810,7 +29810,7 @@ if chunk then pcall(chunk) end
                 Text = "counter stab range",
                 Default = 12,
                 Min = 1,
-                Max = 20,
+                Max = 50,
                 Rounding = 0,
                 Compact = true,
             })
@@ -29822,8 +29822,20 @@ if chunk then pcall(chunk) end
                 Text = "extend range",
                 Default = 20,
                 Min = 5,
-                Max = 20,
+                Max = 50,
                 Rounding = 0,
+                Compact = true,
+            })
+            meleeGroup:AddToggle("melee_extend_heavy_duration", {
+                Text = "extend heavy duration",
+                Default = false,
+            })
+            meleeGroup:AddSlider("melee_heavy_duration", {
+                Text = "heavy duration (s)",
+                Default = 1.5,
+                Min = 0.6,
+                Max = 3.0,
+                Rounding = 2,
                 Compact = true,
             })
 
@@ -29848,7 +29860,7 @@ if chunk then pcall(chunk) end
                 Text = "distance",
                 Default = 20,
                 Min = 1,
-                Max = 25,
+                Max = 50,
                 Rounding = 0,
                 Compact = true,
             })
@@ -30160,6 +30172,75 @@ if chunk then pcall(chunk) end
                     end
                 end
 
+                local function getHeavyWindowDuration()
+                    if Toggles.melee_extend_heavy_duration and Toggles.melee_extend_heavy_duration.Value == true then
+                        local val = Options.melee_heavy_duration and tonumber(Options.melee_heavy_duration.Value) or 1.5
+                        return math.clamp(val, 0.6, 3.0)
+                    end
+                    return 0.625
+                end
+
+                local function resolveHitPart(rootPart)
+                    if rootPart == nil then return nil end
+                    local ch = rootPart.Parent
+                    if ch == nil then return rootPart end
+                    return ch:FindFirstChild("HitboxHead") or ch:FindFirstChild("Head") or rootPart
+                end
+
+                local SHIFT_MAX = 38.5
+                local meleeLosParams = RaycastParams.new()
+                meleeLosParams.FilterType = Enum.RaycastFilterType.Exclude
+                meleeLosParams.IgnoreWater = true
+
+                local function buildMeleeAttackFrames(originRefPos, rootPart, head, yaw, maxReach, preferBehind)
+                    local targetPart = head or resolveHitPart(rootPart)
+                    local hitPos = targetPart ~= nil and targetPart.Position or rootPart.Position
+                    local lookDir = CFrame.fromOrientation(0, yaw, 0).LookVector
+                    local standBack = math.clamp((tonumber(maxReach) or 8) * 0.25, 1.5, 2.5)
+                    local originPos
+                    if preferBehind ~= false then
+                        originPos = hitPos - lookDir * standBack
+                    elseif typeof(originRefPos) == "Vector3" and (hitPos - originRefPos).Magnitude > 1e-3 then
+                        local toHit = hitPos - originRefPos
+                        originPos = hitPos - toHit.Unit * math.min(standBack, toHit.Magnitude)
+                    else
+                        originPos = hitPos - lookDir * standBack
+                    end
+                    if typeof(originRefPos) == "Vector3" then
+                        local delta = originPos - originRefPos
+                        if delta.Magnitude > SHIFT_MAX then
+                            local toHit = hitPos - originRefPos
+                            if toHit.Magnitude > 1e-3 then
+                                local reachCap = math.min(tonumber(maxReach) or 8, 8)
+                                local clampDist = math.min(SHIFT_MAX, math.max(0, toHit.Magnitude - math.min(reachCap * 0.6, 3.0)))
+                                originPos = originRefPos + toHit.Unit * clampDist
+                            else
+                                originPos = originRefPos + delta.Unit * SHIFT_MAX
+                            end
+                        end
+                    end
+                    local rayVec = originPos - hitPos
+                    if rayVec.Magnitude > 0.25 then
+                        local exclude = {}
+                        if lp and lp.Character then table.insert(exclude, lp.Character) end
+                        if rootPart and rootPart.Parent then table.insert(exclude, rootPart.Parent) end
+                        meleeLosParams.FilterDescendantsInstances = exclude
+                        local wallHit = workspace:Raycast(hitPos, rayVec, meleeLosParams)
+                        if wallHit ~= nil then
+                            originPos = wallHit.Position - rayVec.Unit * 0.15
+                        end
+                    end
+                    local toTarget = hitPos - originPos
+                    local startCf
+                    if toTarget.Magnitude > 1e-3 then
+                        startCf = CFrame.lookAt(originPos, hitPos)
+                    else
+                        startCf = CFrame.new(originPos) * CFrame.fromOrientation(0, yaw, 0)
+                    end
+                    local endCf = startCf + startCf.LookVector * 0.1
+                    return startCf, endCf, targetPart
+                end
+
                 local function sendBackstabView(rootPart, fighter, flushNow)
                     installViewHooks()
                     local yaw = enemyBackstabYaw(fighter, rootPart)
@@ -30169,7 +30250,7 @@ if chunk then pcall(chunk) end
                     if flushNow then
                         local enc = encodeCamRot(rot)
                         local now = os.clock()
-                        if flushNow == "force" or enc ~= lastSentCamEnc or (now - lastSentCamAt) >= 0.05 then
+                        if flushNow == "force" or enc ~= lastSentCamEnc or (now - lastSentCamAt) >= 0.03 then
                             lastSentCamEnc = enc
                             lastSentCamAt = now
                             pcall(function()
@@ -30207,11 +30288,14 @@ if chunk then pcall(chunk) end
                             local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
                             local hum = ch and ch:FindFirstChildOfClass("Humanoid")
                             if hrp and hum and hum.Health > 0 then
-                                local d = (hrp.Position - originPos).Magnitude
-                                if d < bestDist then
-                                    bestDist = d
-                                    bestRoot = hrp
-                                    bestFighter = f
+                                local pos = hrp.Position
+                                if math.abs(pos.X) < 100000 and math.abs(pos.Y) < 100000 and math.abs(pos.Z) < 100000 then
+                                    local d = (pos - originPos).Magnitude
+                                    if d < bestDist then
+                                        bestDist = d
+                                        bestRoot = hrp
+                                        bestFighter = f
+                                    end
                                 end
                             end
                         end
@@ -30268,23 +30352,41 @@ if chunk then pcall(chunk) end
                     return nil
                 end
 
-                local function fireMeleeAttack(item, targetRoot, targetHead, isHeavy, yaw)
-                    local targetCf = CFrame.new(targetRoot.Position) * CFrame.fromOrientation(-1.5707963267948966, yaw, 0)
-                    local encCf = encodeCFrame(targetCf)
-                    local encObj = encodeCFrame(CFrame.new(0, 0.1, 0))
+                local function pickMeleeAnimEnum(item, isHeavy)
+                    local baseKey = isHeavy and "HeavyAttack" or "Attack"
+                    local counterField = isHeavy and "_ueHeavyNum" or "_ueAttackNum"
+                    local count = 1
+                    local vm = item and item.ViewModel
+                    if vm ~= nil and type(vm.GetAnimationKeys) == "function" then
+                        local ok, keys = pcall(vm.GetAnimationKeys, vm, baseKey)
+                        if ok and type(keys) == "table" and #keys > 0 then
+                            count = #keys
+                        end
+                    end
+                    local nextNum = ((rawget(item, counterField) or 0) % count) + 1
+                    pcall(rawset, item, counterField, nextNum)
+                    return toEnum(baseKey .. tostring(nextNum))
+                        or toEnum(baseKey .. "1")
+                        or toEnum(isHeavy and "HeavyAttackAnimation1" or "AttackAnimation1")
+                end
+
+                local function fireMeleeAttack(item, targetRoot, targetHead, isHeavy, yaw, preferBehind)
+                    local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    local originRefPos = myRoot and myRoot.Position or nil
+                    local reach = isHeavy and (item.Info and tonumber(item.Info.HeavyAttackReach) or 8) or (item.Info and tonumber(item.Info.AttackReach) or 6)
+                    local startCf, endCf, hitPart = buildMeleeAttackFrames(originRefPos, targetRoot, targetHead, yaw, reach, preferBehind)
                     local actName = isHeavy and "StartAiming" or "StartShooting"
-                    local animName = isHeavy and "HeavyAttackAnimation1" or "AttackAnimation1"
                     local actEnum = toEnum(actName)
-                    local animEnum = toEnum(animName) or toEnum(isHeavy and "HeavyAttack1" or "Attack1")
-                    if actEnum == nil then return end
+                    local animEnum = pickMeleeAnimEnum(item, isHeavy)
+                    if actEnum == nil or hitPart == nil then return end
                     local oid = getItemObjectId(item)
                     if oid == nil then return end
                     local args = {
                         ["\1"] = {
-                            ["\0"] = encCf,
-                            ["\1"] = encCf,
-                            ["\2"] = targetHead,
-                            ["\3"] = encObj,
+                            ["\0"] = encodeCFrame(startCf),
+                            ["\1"] = encodeCFrame(endCf),
+                            ["\2"] = hitPart,
+                            ["\3"] = encodeCFrame(CFrame.new(0, 0.1, 0)),
                         },
                         ["\2"] = animEnum,
                     }
@@ -30295,13 +30397,20 @@ if chunk then pcall(chunk) end
                     internalSending = false
                 end
 
+                local manualHeavyUntil, manualHeavyNextAt, manualHeavyItem = 0, 0, nil
+
                 local function processManualMelee(a1, a2, a3)
                     if not isAlive() or internalSending then
                         return false
                     end
                     local extendOn = Toggles.melee_extend_range and Toggles.melee_extend_range.Value == true
                     local alwaysBackstab = Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value == true
-                    if not extendOn and not alwaysBackstab then
+                    local heavyDurOn = Toggles.melee_extend_heavy_duration and Toggles.melee_extend_heavy_duration.Value == true
+                    local auraOn = Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value == true
+                    local auraQuick = Toggles.melee_aura_quick_melee and Toggles.melee_aura_quick_melee.Value == true
+                    local auraBack = Toggles.melee_aura_backstab and Toggles.melee_aura_backstab.Value == true
+                    local auraAssist = auraOn and (auraQuick or auraBack)
+                    if not extendOn and not alwaysBackstab and not heavyDurOn and not auraAssist then
                         return false
                     end
                     local actName = fromEnum(a2)
@@ -30310,34 +30419,47 @@ if chunk then pcall(chunk) end
                     end
                     local myFighter = getMyFighter()
                     local item = findMeleeItem(myFighter, a1, nil)
-                    if not item or type(a3) ~= "table" or type(a3["\1"]) ~= "table" then
+                    if not item then
+                        return false
+                    end
+                    if actName == "StartAiming" and heavyDurOn and (item.Name == "Knife" or item.Name == "Glast Shard") then
+                        local now = os.clock()
+                        manualHeavyUntil = now + getHeavyWindowDuration()
+                        manualHeavyNextAt = now + 1 / 60
+                        manualHeavyItem = item
+                    end
+                    if type(a3) ~= "table" or type(a3["\1"]) ~= "table" then
                         return false
                     end
                     local payload = a3["\1"]
-                    local startCf = decodeCFrame(payload["\0"])
+                    local startCfDec = decodeCFrame(payload["\0"])
                     local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
                     local cam = workspace.CurrentCamera
-                    local searchOrigin = (typeof(startCf) == "CFrame") and startCf.Position or (myRoot and myRoot.Position) or (cam and cam.CFrame.Position)
-                    if not searchOrigin then return false end
-                    local range = extendOn and (Options.melee_extend_range_dist and Options.melee_extend_range_dist.Value or 20) or 15
-                    local targetRoot, targetFighter = findClosestEnemy(searchOrigin, range, true)
-                    if not targetRoot and myRoot then
-                        targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, true)
+                    local originRefPos = (myRoot and myRoot.Position) or (typeof(startCfDec) == "CFrame" and startCfDec.Position) or (cam and cam.CFrame.Position)
+                    if not originRefPos then return false end
+                    local effectiveExtend = extendOn or auraAssist
+                    local auraDist = Options.melee_aura_distance and tonumber(Options.melee_aura_distance.Value) or 20
+                    local extRange = extendOn and (Options.melee_extend_range_dist and tonumber(Options.melee_extend_range_dist.Value) or 20) or 15
+                    local range = effectiveExtend and math.max(extRange, auraAssist and auraDist or 0) or 15
+                    local targetRoot, targetFighter = findClosestEnemy(originRefPos, range, true)
+                    if not targetRoot and typeof(startCfDec) == "CFrame" and startCfDec.Position ~= originRefPos then
+                        targetRoot, targetFighter = findClosestEnemy(startCfDec.Position, range, true)
                     end
                     if not targetRoot then
                         return false
                     end
+                    local wantBackstab = alwaysBackstab or (auraAssist and auraBack)
                     local yaw = enemyBackstabYaw(targetFighter, targetRoot)
-                    if alwaysBackstab then
+                    if wantBackstab then
                         sendBackstabView(targetRoot, targetFighter, "force")
                     end
-                    if extendOn then
-                        local targetCf = CFrame.new(targetRoot.Position) * CFrame.fromOrientation(-1.5707963267948966, yaw, 0)
-                        local encCf = encodeCFrame(targetCf)
-                        payload["\0"] = encCf
-                        payload["\1"] = encCf
-                        local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
-                        payload["\2"] = head
+                    if effectiveExtend then
+                        local head = resolveHitPart(targetRoot)
+                        local reach = (actName == "StartAiming" and (item.Info and tonumber(item.Info.HeavyAttackReach) or 8)) or (item.Info and tonumber(item.Info.AttackReach) or 6)
+                        local startCf, endCf, hitPart = buildMeleeAttackFrames(originRefPos, targetRoot, head, yaw, reach, wantBackstab)
+                        payload["\0"] = encodeCFrame(startCf)
+                        payload["\1"] = encodeCFrame(endCf)
+                        payload["\2"] = hitPart
                         payload["\3"] = encodeCFrame(CFrame.new(0, 0.1, 0))
                     end
                     return true
@@ -30406,6 +30528,36 @@ if chunk then pcall(chunk) end
                 local nextCounterStab, counterWindowUntil, counterNextResend = 0, 0, 0
                 local nextMeleeAura, auraWindowUntil, auraNextResend, nextQuickAura = 0, 0, 0, 0
 
+                local function stepManualHeavy()
+                    local now = os.clock()
+                    if now >= manualHeavyUntil then return end
+                    if now < manualHeavyNextAt then return end
+                    if not (Toggles.melee_extend_heavy_duration and Toggles.melee_extend_heavy_duration.Value) then
+                        manualHeavyUntil = 0
+                        return
+                    end
+                    local melee = manualHeavyItem
+                    if not melee or not melee.IsEquipped then
+                        manualHeavyUntil = 0
+                        return
+                    end
+                    local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    if not myRoot then return end
+                    local extendOn = Toggles.melee_extend_range and Toggles.melee_extend_range.Value == true
+                    local range = extendOn and (Options.melee_extend_range_dist and tonumber(Options.melee_extend_range_dist.Value) or 20) or 15
+                    local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, true)
+                    if not targetRoot then return end
+                    local head = resolveHitPart(targetRoot)
+                    if not head then return end
+                    manualHeavyNextAt = now + 1 / 60
+                    local alwaysBackstab = Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value == true
+                    local yaw = enemyBackstabYaw(targetFighter, targetRoot)
+                    if alwaysBackstab then
+                        yaw = sendBackstabView(targetRoot, targetFighter, "force")
+                    end
+                    fireMeleeAttack(melee, targetRoot, head, true, yaw, alwaysBackstab)
+                end
+
                 local function stepCounterStab()
                     if not (Toggles.melee_counter_stab and Toggles.melee_counter_stab.Value) then return end
                     if not (Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value) then return end
@@ -30424,16 +30576,20 @@ if chunk then pcall(chunk) end
                     local range = Options.melee_counter_stab_range and Options.melee_counter_stab_range.Value or 12
                     local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, false)
                     if not targetRoot then return end
-                    local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
+                    local head = resolveHitPart(targetRoot)
+                    if not head then return end
+                    local windowDur = getHeavyWindowDuration()
+                    local heavyCd = (knife.Info and tonumber(knife.Info.HeavyAttackCooldown)) or 1.25
                     if inWindow then
                         counterNextResend = now + 1 / 60
                     else
-                        nextCounterStab = now + 0.8
-                        counterWindowUntil = now + 0.625
+                        local nextCycle = (windowDur > 0.625) and math.max(windowDur + 0.05, heavyCd * 0.64) or math.max(heavyCd * 0.64, 0.35)
+                        nextCounterStab = now + nextCycle
+                        counterWindowUntil = now + windowDur
                         counterNextResend = now + 1 / 60
                     end
                     local yaw = sendBackstabView(targetRoot, targetFighter, "force")
-                    fireMeleeAttack(knife, targetRoot, head, true, yaw)
+                    fireMeleeAttack(knife, targetRoot, head, true, yaw, true)
                 end
 
                 local function stepMeleeAura()
@@ -30444,7 +30600,8 @@ if chunk then pcall(chunk) end
                     local dist = Options.melee_aura_distance and Options.melee_aura_distance.Value or 20
                     local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, dist, true)
                     if not targetRoot then return end
-                    local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
+                    local head = resolveHitPart(targetRoot)
+                    if not head then return end
                     local myFighter = getMyFighter()
                     if not myFighter then return end
                     local onlyKnife = Toggles.melee_aura_only_knife and Toggles.melee_aura_only_knife.Value
@@ -30464,7 +30621,18 @@ if chunk then pcall(chunk) end
                     if not melee then return end
                     if not melee.IsEquipped then
                         if not quickMelee or now < nextQuickAura then return end
-                        if type(myFighter.QuickAttack) == "function" then
+                        if type(myFighter.QuickAttackDown) == "function" then
+                            nextQuickAura = now + 0.65
+                            if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
+                                sendBackstabView(targetRoot, targetFighter, "force")
+                            end
+                            pcall(myFighter.QuickAttackDown, myFighter, "Melee")
+                            _task.delay(0.08, function()
+                                if type(myFighter.QuickAttackUp) == "function" then
+                                    pcall(myFighter.QuickAttackUp, myFighter, "Melee")
+                                end
+                            end)
+                        elseif type(myFighter.QuickAttack) == "function" then
                             nextQuickAura = now + 0.65
                             if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
                                 sendBackstabView(targetRoot, targetFighter, "force")
@@ -30476,32 +30644,40 @@ if chunk then pcall(chunk) end
                     local canHeavy = doBackstab and (melee.Name == "Knife" or melee.Name == "Glast Shard")
                     if canHeavy then
                         local inWindow = now < auraWindowUntil
+                        local windowDur = getHeavyWindowDuration()
+                        local heavyCd = (melee.Info and tonumber(melee.Info.HeavyAttackCooldown)) or 1.25
                         if inWindow then
                             if now < auraNextResend then return end
                             auraNextResend = now + 1 / 60
                         elseif now < nextMeleeAura then
                             return
                         else
-                            nextMeleeAura = now + 0.8
-                            auraWindowUntil = now + 0.625
+                            local nextCycle = (windowDur > 0.625) and math.max(windowDur + 0.05, heavyCd * 0.64) or math.max(heavyCd * 0.64, 0.35)
+                            nextMeleeAura = now + nextCycle
+                            auraWindowUntil = now + windowDur
                             auraNextResend = now + 1 / 60
                         end
                         local yaw = sendBackstabView(targetRoot, targetFighter, "force")
-                        fireMeleeAttack(melee, targetRoot, head, true, yaw)
+                        fireMeleeAttack(melee, targetRoot, head, true, yaw, true)
                     else
                         if now < nextMeleeAura then return end
                         local cd = (melee.Info and tonumber(melee.Info.AttackCooldown)) or 0.6
                         nextMeleeAura = now + math.max(cd, 0.35)
+                        local wantBack = doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value)
                         local yaw = 0
-                        if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
+                        if wantBack then
                             yaw = sendBackstabView(targetRoot, targetFighter, "force")
                         end
-                        fireMeleeAttack(melee, targetRoot, head, false, yaw)
+                        fireMeleeAttack(melee, targetRoot, head, false, yaw, wantBack)
                     end
                 end
 
                 local function stepAlwaysBackstab()
-                    if not (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
+                    local alwaysOn = Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value == true
+                    local auraOn = Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value == true
+                    local auraBack = Toggles.melee_aura_backstab and Toggles.melee_aura_backstab.Value == true
+                    local csOn = Toggles.melee_counter_stab and Toggles.melee_counter_stab.Value == true
+                    if not alwaysOn and not (auraOn and (auraBack or csOn)) then
                         setBackstabRot(nil)
                         return
                     end
@@ -30515,12 +30691,15 @@ if chunk then pcall(chunk) end
                         setBackstabRot(nil)
                         return
                     end
-                    local searchRange = 30
+                    local searchRange = 50
                     if Toggles.melee_extend_range and Toggles.melee_extend_range.Value and Options.melee_extend_range_dist then
                         searchRange = math.max(searchRange, Options.melee_extend_range_dist.Value)
                     end
-                    if Toggles.melee_aura_enabled and Toggles.melee_aura_enabled.Value and Options.melee_aura_distance then
+                    if auraOn and Options.melee_aura_distance then
                         searchRange = math.max(searchRange, Options.melee_aura_distance.Value)
+                    end
+                    if csOn and Options.melee_counter_stab_range then
+                        searchRange = math.max(searchRange, Options.melee_counter_stab_range.Value)
                     end
                     local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, searchRange, true)
                     if not targetRoot then
@@ -30590,6 +30769,7 @@ if chunk then pcall(chunk) end
                         pcall(installInputHook)
                     end
                     pcall(stepAlwaysBackstab)
+                    pcall(stepManualHeavy)
                     pcall(stepCounterStab)
                     pcall(stepMeleeAura)
                 end)
