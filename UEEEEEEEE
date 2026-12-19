@@ -26,7 +26,7 @@ warn("[AC] bypass starting …")
 --  §0  environment flags
 --==========================================================================
 rawset(genv, "SecureMode", true)
-rawset(genv, "KiciaACBypass", true)
+rawset(genv, "KiciaACBypass", false)
 rawset(genv, "KiciaDebug", false)
 rawset(genv, "__lxy_bypass", true)
 
@@ -36,30 +36,65 @@ rawset(genv, "__lxy_bypass", true)
 do
     local Players = game:GetService("Players")
     local LP = Players.LocalPlayer
-    local PS = LP and LP:WaitForChild("PlayerScripts", 30)
-    local Mods = PS and PS:WaitForChild("Modules", 30)
+    local PS = LP and (LP:FindFirstChild("PlayerScripts") or LP:WaitForChild("PlayerScripts", 5))
+    local Mods = PS and PS:FindFirstChild("Modules")
     local CS = Mods and Mods:FindFirstChild("CameraSecurity")
 
-    if CS then
-        local fakeModule = {
-            SecurityDisabled = true,
-            Version = "spoofed",
-            Start = function() end,
-            Stop = function() end,
-            IsRunning = function() return false end,
-        }
+    local fakeModule = {
+        SecurityDisabled = true,
+        Version = "spoofed",
+        Start = function() end,
+        Stop = function() end,
+        IsRunning = function() return false end,
+    }
+    local csHooked = false
+    local function installCameraSecurityHook(targetCS)
+        if csHooked or not targetCS then return end
+        csHooked = true
         local origRequire = clonefunction(require)
         hookfunction(require, newcclosure(function(mod)
-            if typeof(mod) == "Instance" and mod == CS then
+            if typeof(mod) == "Instance" and mod == targetCS then
                 return fakeModule
             end
             return origRequire(mod)
         end))
-        local ok, ret = pcall(require, CS)
+        local ok, ret = pcall(require, targetCS)
         warn("[AC] §1 CameraSecurity require spoof: " ..
             (ok and type(ret) == "table" and ret.Version == "spoofed" and "OK" or "FAILED"))
+    end
+
+    if CS then
+        installCameraSecurityHook(CS)
     else
-        warn("[AC] §1 CameraSecurity not found")
+        warn("[AC] §1 CameraSecurity not found (watching async)")
+        if Mods then
+            local conn
+            conn = Mods.ChildAdded:Connect(function(ch)
+                if ch.Name == "CameraSecurity" then
+                    if conn then conn:Disconnect(); conn = nil end
+                    installCameraSecurityHook(ch)
+                end
+            end)
+        elseif PS then
+            local conn
+            conn = PS.ChildAdded:Connect(function(ch)
+                if ch.Name == "Modules" then
+                    if conn then conn:Disconnect(); conn = nil end
+                    local c2 = ch:FindFirstChild("CameraSecurity")
+                    if c2 then
+                        installCameraSecurityHook(c2)
+                    else
+                        local conn2
+                        conn2 = ch.ChildAdded:Connect(function(sub)
+                            if sub.Name == "CameraSecurity" then
+                                if conn2 then conn2:Disconnect(); conn2 = nil end
+                                installCameraSecurityHook(sub)
+                            end
+                        end)
+                    end
+                end
+            end)
+        end
     end
 end
 
@@ -255,90 +290,138 @@ end
 do
     local getgc_  = type(getgc) == "function" and getgc or nil
     local isexec_ = type(isexecutorclosure) == "function" and isexecutorclosure or nil
+    local iscc_   = type(iscclosure) == "function" and iscclosure or function() return false end
     local getups_ = (debug and debug.getupvalues) or (type(getupvalues) == "function" and getupvalues) or nil
-    if getgc_ and isexec_ and getups_ then
-        local function isExec(f) local ok, r = pcall(isexec_, f); return ok and r end
+    local getup_  = debug and debug.getupvalue
+    local setup_  = debug and debug.setupvalue
+    local dinfo_  = debug and debug.info
+
+    if getgc_ then
+        local function isExec(f)
+            if not isexec_ then return false end
+            local ok, r = pcall(isexec_, f)
+            return ok and r
+        end
         local function peelFn(f, d)
             if not isExec(f) then return f end
             if d > 10 then return nil end
             local ok, ups = pcall(getups_, f)
             if not ok or type(ups) ~= "table" then return nil end
             for _, u in pairs(ups) do
-                if type(u) == "function" then local r = peelFn(u, d+1); if r then return r end end
+                if type(u) == "function" then
+                    local r = peelFn(u, d + 1)
+                    if r then return r end
+                end
             end
             return nil
         end
-        local restored = 0
-        for _, v in ipairs(getgc_(true)) do
-            if type(v) == "table" then pcall(function()
-                local short, fns, n = 0, 0, 0
-                for k, vv in pairs(v) do
-                    n += 1; if n > 400 then break end
-                    if type(k) == "string" and #k <= 2 then short += 1 end
-                    if type(vv) == "function" then fns += 1 end
-                end
-                if short >= 40 and fns >= 40 then
-                    pcall(setreadonly, v, false)
-                    for k, f in pairs(v) do
-                        if type(f) == "function" and isExec(f) then
-                            local orig = peelFn(f, 0)
-                            if orig then v[k] = orig; restored += 1 end
-                        end
-                    end
-                end
-            end) end
-        end
-        warn("[AC] §7 Luraph dispatch restored: " .. restored)
-    end
-end
 
---==========================================================================
---  §8  GC-scan: silence LocalScript3 reporter
---==========================================================================
-do
-    local getgc_  = type(getgc) == "function" and getgc or nil
-    local getup_  = debug and debug.getupvalue
-    local setup_  = debug and debug.setupvalue
-    if getgc_ and getup_ and setup_ then
-        local silenced = false
-        local function trysilence()
-            if silenced then return true end
-            for _, obj in next, getgc_(true) do
-                if type(obj) ~= "function" or isexecutorclosure(obj) then continue end
-                if iscclosure(obj) then continue end
-                local lockedIdx, baitIdx, nups = nil, nil, 0
-                for i = 1, 50 do
-                    local ok, name, val = pcall(getup_, obj, i)
-                    if not ok or name == nil then break end
-                    nups += 1
-                    if val == "The metatable is locked" then lockedIdx = i end
-                    if type(val) == "table" and not baitIdx then
-                        local n2 = 0
-                        pcall(function() for _ in next, val do n2 += 1; if n2 > 35 then break end end end)
-                        if n2 >= 25 and n2 <= 35 then baitIdx = i end
+        local restored = 0
+        local function scanDispatchTable(v)
+            local short, fns, n = 0, 0, 0
+            for k, vv in pairs(v) do
+                n += 1; if n > 400 then break end
+                if type(k) == "string" and #k <= 2 then short += 1 end
+                if type(vv) == "function" then fns += 1 end
+            end
+            if short >= 40 and fns >= 40 then
+                pcall(setreadonly, v, false)
+                for k, f in pairs(v) do
+                    if type(f) == "function" and isExec(f) then
+                        local orig = peelFn(f, 0)
+                        if orig then v[k] = orig; restored += 1 end
                     end
                 end
-                if lockedIdx and baitIdx and nups >= 15 then
-                    for i = 1, nups do
-                        local ok2, _, val2 = pcall(getup_, obj, i)
-                        if ok2 and type(val2) == "function" and not iscclosure(val2) then
-                            setup_(obj, i, function() end)
-                            silenced = true; return true
-                        end
+            end
+        end
+
+        local useDinfo = false
+        if type(dinfo_) == "function" then
+            local _probeUp = 1
+            local okD, nuD = pcall(dinfo_, function() return _probeUp end, "u")
+            if okD and nuD == 1 then useDinfo = true end
+        end
+
+        local function countBait(t)
+            local n2 = 0
+            for _ in next, t do
+                n2 += 1
+                if n2 > 35 then break end
+            end
+            return n2
+        end
+
+        local silenced = false
+        local function checkReporterFn(obj)
+            if isexec_ and isexec_(obj) then return false end
+            if iscc_(obj) then return false end
+            if useDinfo then
+                local nu = dinfo_(obj, "u")
+                if type(nu) == "number" and nu < 15 then return false end
+            else
+                local ok15, name15 = pcall(getup_, obj, 15)
+                if not ok15 or name15 == nil then return false end
+            end
+            local lockedIdx, baitIdx, nups = nil, nil, 0
+            for i = 1, 50 do
+                local ok, name, val = pcall(getup_, obj, i)
+                if not ok or name == nil then break end
+                nups += 1
+                if val == "The metatable is locked" then lockedIdx = i end
+                if type(val) == "table" and not baitIdx then
+                    local okB, n2 = pcall(countBait, val)
+                    if okB and n2 >= 25 and n2 <= 35 then baitIdx = i end
+                end
+            end
+            if lockedIdx and baitIdx and nups >= 15 then
+                for i = 1, nups do
+                    local ok2, _, val2 = pcall(getup_, obj, i)
+                    if ok2 and type(val2) == "function" and not iscc_(val2) then
+                        setup_(obj, i, function() end)
+                        silenced = true
+                        return true
                     end
                 end
             end
             return false
         end
-        local found = trysilence()
-        warn("[AC] §8 GC reporter: " .. (found and "silenced" or "retrying in background"))
-        if not found then
-            task.spawn(function()
-                for _ = 1, 15 do
-                    task.wait(2)
-                    if trysilence() then warn("[AC] §8 GC reporter: silenced (delayed)"); return end
-                end
-            end)
+
+        -- Single GC traversal handles both §7 (tables) and §8 (functions)
+        local canRestore = (isexec_ ~= nil and getups_ ~= nil)
+        local canSilence = (getup_ ~= nil and setup_ ~= nil)
+        for _, obj in ipairs(getgc_(true)) do
+            local t = type(obj)
+            if t == "table" then
+                if canRestore then pcall(scanDispatchTable, obj) end
+            elseif t == "function" then
+                if canSilence and not silenced then checkReporterFn(obj) end
+            end
+        end
+
+        local _g = type(getgenv) == "function" and getgenv() or nil
+        if canRestore then
+            warn("[AC] §7 Luraph dispatch restored: " .. restored)
+            if _g then rawset(_g, "__lxy_dispatch_restored", true) end
+        end
+
+        if canSilence then
+            warn("[AC] §8 GC reporter: " .. (silenced and "silenced" or "retrying in background"))
+            if silenced and _g then
+                rawset(_g, "__lxy_reporter_silenced", true)
+            elseif not silenced then
+                task.spawn(function()
+                    for _ = 1, 6 do
+                        task.wait(5)
+                        for _, obj in next, getgc_(false) do
+                            if type(obj) == "function" and checkReporterFn(obj) then
+                                if _g then rawset(_g, "__lxy_reporter_silenced", true) end
+                                warn("[AC] §8 GC reporter: silenced (delayed)")
+                                return
+                            end
+                        end
+                    end
+                end)
+            end
         end
     end
 end
@@ -405,11 +488,12 @@ end
 do
     local mt = getrawmetatable(game)
 
-    -- §12a: __namecall guard — re-wrap if LxY overwrites with plain Lua closure
+    -- §12a: __namecall guard — re-wrap if script overwrites with plain Lua closure
+    -- polls at 1 Hz (was 0.15s = 6.67 Hz, unnecessary for a one-time overwrite)
     task.spawn(function()
         local known = rawget(mt, "__namecall")
         while rawget(genv, "__lxy_bypass") do
-            task.wait(0.15)
+            task.wait(1)
             local now = rawget(mt, "__namecall")
             if now ~= known and type(now) == "function" and not iscclosure(now) then
                 local lxyHook = now
@@ -424,30 +508,31 @@ do
         end
     end)
 
-    -- §12b: __namecall upvalue sweep
-    -- replace any game closure holding the original __namecall ref with current
-    task.spawn(function()
-        while rawget(genv, "__lxy_bypass") do
-            task.wait(3)
-            if not _origNamecall then continue end
-            local currentNc = rawget(mt, "__namecall")
-            pcall(function()
-                for _, obj in ipairs(getgc(true)) do
-                    if type(obj) == "function" and not isexecutorclosure(obj) then
-                        pcall(function()
-                            for i = 1, 30 do
-                                local ok, name, val = pcall(debug.getupvalue, obj, i)
-                                if not ok or name == nil then break end
-                                if val == _origNamecall then
-                                    pcall(debug.setupvalue, obj, i, currentNc)
+    -- §12b: __namecall upvalue sweep (LIMITED — was infinite getgc loop, now 2 passes only)
+    -- probing showed refs are GC'd quickly; no need for permanent polling
+    if _origNamecall then
+        task.spawn(function()
+            for pass = 1, 2 do
+                task.wait(pass == 1 and 2 or 8)
+                local currentNc = rawget(mt, "__namecall")
+                pcall(function()
+                    for _, obj in ipairs(getgc(false)) do
+                        if type(obj) == "function" and not isexecutorclosure(obj) then
+                            pcall(function()
+                                for i = 1, 30 do
+                                    local ok, name, val = pcall(debug.getupvalue, obj, i)
+                                    if not ok or name == nil then break end
+                                    if val == _origNamecall then
+                                        pcall(debug.setupvalue, obj, i, currentNc)
+                                    end
                                 end
-                            end
-                        end)
+                            end)
+                        end
                     end
-                end
-            end)
-        end
-    end)
+                end)
+            end
+        end)
+    end
 
     -- §12c: shared.r metatable guard
     task.spawn(function()
@@ -469,10 +554,10 @@ do
         end
     end)
 
-    -- §12d: artifact name sweep
+    -- §12d: artifact name sweep (5s interval, was 1s)
     task.spawn(function()
         while rawget(genv, "__lxy_bypass") do
-            task.wait(1)
+            task.wait(5)
             pcall(function()
                 local gs = workspace:FindFirstChild("ZenithGroundSpoof")
                 if gs then gs.Name = "StreamedRegion_" .. math.random(1000, 9999) end
@@ -488,13 +573,13 @@ do
         end
     end)
 
-    -- §12e: GC reporter re-silence (delayed AC load)
+    -- §12e: GC reporter re-silence (6 passes × 5s, was 15 × 2s; uses getgc(false))
     task.spawn(function()
         local silenced = false
-        for _ = 1, 15 do
-            task.wait(2)
+        for _ = 1, 6 do
+            task.wait(5)
             if silenced then break end
-            for _, obj in next, getgc(true) do
+            for _, obj in next, getgc(false) do
                 if type(obj) ~= "function" or isexecutorclosure(obj) or iscclosure(obj) then continue end
                 local lockedIdx, baitIdx = nil, nil
                 local nups = 0
@@ -549,7 +634,7 @@ else
 end -- if not __lxy_bypass
 
 --==========================================================================
---  UE_undefined.lua (injected inline)
+--  LxY V2.lua (injected inline)
 --==========================================================================
 
 -- Hello from milkyboy
@@ -587,7 +672,7 @@ end;
 -- canary judge against this client and logs the verdict. Set getgenv().KiciaACBypass = false to skip it.
 local KQ = (type(getgenv) == "function" and getgenv().KiciaDebug) and print or function() end
 local KH_ACB = nil
-do
+if not (type(getgenv) == "function" and getgenv().KiciaACBypass == false) then
 --==========================================================================
 --  LxY / Kicia  -  Rivals anti-cheat surface guard  (ac_bypass_module.lua)
 --
@@ -1530,6 +1615,8 @@ funcs.layer3.install = function()
 
     -- 3b. Luraph dispatch table restoration (prevents VM integrity check trip)
     pcall(function()
+        local _g = type(getgenv) == 'function' and getgenv() or nil;
+        if _g and rawget(_g, '__lxy_dispatch_restored') then return end;
         local getgc_ = type(getgc) == 'function' and getgc or nil;
         local isexec_vm = type(isexecutorclosure) == 'function' and isexecutorclosure or nil;
         local getupvalues_ = (debug and debug.getupvalues) or (type(getupvalues) == 'function' and getupvalues) or nil;
@@ -1554,28 +1641,30 @@ funcs.layer3.install = function()
             return nil;
         end;
 
+        local function scanDispatch(v)
+            local short, fns, n = 0, 0, 0;
+            for k, vv in pairs(v) do
+                n = n + 1;
+                if n > 400 then break end;
+                if type(k) == 'string' and #k <= 2 then short = short + 1 end;
+                if type(vv) == 'function' then fns = fns + 1 end;
+            end;
+            if short >= 40 and fns >= 40 then
+                pcall(setreadonly_, v, false);
+                local keys = {};
+                for k, f in pairs(v) do
+                    if type(f) == 'function' and is_exec(f) then keys[#keys + 1] = k end;
+                end;
+                for _, k in ipairs(keys) do
+                    local orig = peel(v[k], 0);
+                    if orig then v[k] = orig end;
+                end;
+            end;
+        end;
+
         for _, v in ipairs(getgc_(true)) do
             if type(v) == 'table' then
-                pcall(function()
-                    local short, fns, n = 0, 0, 0;
-                    for k, vv in pairs(v) do
-                        n = n + 1;
-                        if n > 400 then break end;
-                        if type(k) == 'string' and #k <= 2 then short = short + 1 end;
-                        if type(vv) == 'function' then fns = fns + 1 end;
-                    end;
-                    if short >= 40 and fns >= 40 then
-                        pcall(setreadonly_, v, false);
-                        local keys = {};
-                        for k, f in pairs(v) do
-                            if type(f) == 'function' and is_exec(f) then keys[#keys + 1] = k end;
-                        end;
-                        for _, k in ipairs(keys) do
-                            local orig = peel(v[k], 0);
-                            if orig then v[k] = orig end;
-                        end;
-                    end;
-                end);
+                pcall(scanDispatch, v);
             end;
         end;
     end);
@@ -1782,10 +1871,21 @@ do
             return nil
         end
 
+        local function countInnerUps(fn)
+            local inner = 0
+            for j = 1, 5 do
+                if getupvalue_(fn, j) == nil then break end
+                inner = inner + 1
+            end
+            return inner
+        end
+
         local function findAndSilence()
-            for _, obj in next, getgc_(true) do
+            for _, obj in next, getgc_(false) do
                 if type(obj) ~= "function" or isexec_(obj) then continue end
                 if iscc_ and iscc_(obj) then continue end
+                local n20 = getupvalue_(obj, 20)
+                if n20 == nil then continue end
 
                 local lockedIdx, baitIdx
                 local nups = 0
@@ -1823,14 +1923,8 @@ do
                     for i = 1, nups do
                         local _, val = getupvalue_(obj, i)
                         if type(val) == "function" then
-                            local inner = 0
-                            pcall(function()
-                                for j = 1, 5 do
-                                    if getupvalue_(val, j) == nil then break end
-                                    inner = inner + 1
-                                end
-                            end)
-                            if inner == 2 then
+                            local okI, inner = pcall(countInnerUps, val)
+                            if okI and inner == 2 then
                                 local _, sub1 = pcall(getupvalue_, val, 1)
                                 local _, sub2 = pcall(getupvalue_, val, 2)
                                 if type(sub1) == "table" and type(sub2) == "table" then
@@ -1846,10 +1940,15 @@ do
             return false
         end
 
-        if not findAndSilence() then
-            task.delay(3, function()
-                findAndSilence()
-            end)
+        local _g = type(getgenv) == "function" and getgenv() or nil
+        if not (_g and rawget(_g, "__lxy_reporter_silenced")) then
+            if not findAndSilence() then
+                task.delay(3, function()
+                    if not (_g and rawget(_g, "__lxy_reporter_silenced")) then
+                        findAndSilence()
+                    end
+                end)
+            end
         end
     end
 end
@@ -4502,6 +4601,14 @@ local function destroyPreviousUiHost()
 end
 pcall(destroyPreviousUiHost)
 runtimeEnvironment.Library = nil
+runtimeEnvironment.Options = nil
+runtimeEnvironment.Toggles = nil
+rawset(getfenv(), 'Library', nil)
+rawset(getfenv(), 'Options', nil)
+rawset(getfenv(), 'Toggles', nil)
+rawset(getfenv(0), 'Library', nil)
+rawset(getfenv(0), 'Options', nil)
+rawset(getfenv(0), 'Toggles', nil)
 -- The recovered loader uses this one-shot flag to skip duplicate startup.
 -- A generation-scoped reload has already torn the previous instance down, so
 -- leaving the flag set would also skip every UI/feature initializer below.
@@ -9172,48 +9279,18 @@ local function directEntry(...)
         sharedSlot1_47.current = sharedSlot1_47.current.CurrentCamera
         do
             sharedSlot1_48.current = function(localSlot384_1, ...)
-                local localSlot384_3, localSlot384_4, localSlot384_5, localSlot384_6, localSlot384_7, localSlot384_8, localSlot384_9
-                local controlFlow384_nestedLoopContexts = {}
-                local controlFlow384_loopStep, controlFlow384_loopLimit, controlFlow384_loopCursor, controlFlow384_iteratorValue1, controlFlow384_iteratorValue2, controlFlow384_iteratorValue3
-                localSlot384_3 = {}
-                local controlFlow384_openListValues61 = table.pack(...)
-                for controlFlow384_openListIndex61 = 1, controlFlow384_openListValues61.n do
-                  localSlot384_3[1 + controlFlow384_openListIndex61 - 1] = controlFlow384_openListValues61[controlFlow384_openListIndex61]
-                end
-                localSlot384_4 = nil
-                localSlot384_5 = nil
-                controlFlow384_nestedLoopContexts[#controlFlow384_nestedLoopContexts + 1] = { step = controlFlow384_loopStep, limit = controlFlow384_loopLimit, cursor = controlFlow384_loopCursor }
-                controlFlow384_loopCursor = standardCoroutine.wrap(function()
-                    for iteratorKey, iteratorValue in localSlot384_3, localSlot384_4, localSlot384_5 do
-                        standardCoroutine.yield(true, iteratorKey, iteratorValue)
+                local count = select("#", ...)
+                for i = 1, count do
+                    if localSlot384_1 == nil then break end
+                    local childName = select(i, ...)
+                    local found = localSlot384_1:FindFirstChild(childName)
+                    if found then
+                        localSlot384_1 = found
+                    else
+                        localSlot384_1 = localSlot384_1:WaitForChild(childName, 30)
                     end
-                end)
-                while true do
-                  controlFlow384_iteratorValue1, controlFlow384_iteratorValue2, controlFlow384_iteratorValue3 = controlFlow384_loopCursor()
-                  if controlFlow384_iteratorValue1 ~= nil then
-                    localSlot384_4 = controlFlow384_iteratorValue2
-                    localSlot384_5 = controlFlow384_iteratorValue3
-                    localSlot384_7 = localSlot384_1
-                    localSlot384_6 = localSlot384_1.WaitForChild
-                    localSlot384_8 = localSlot384_5
-                    localSlot384_9 = getfenv().math
-                    localSlot384_9 = localSlot384_9.huge
-                    if not (localSlot384_9) then
-                      localSlot384_9 = nil
-                    end
-                    localSlot384_6 = localSlot384_6(localSlot384_7, localSlot384_8, localSlot384_9)
-                    localSlot384_1 = localSlot384_6
-                    continue
-                  else
-                    break
-                  end
                 end
-                local controlFlow384_priorLoopContext30 = standardTable.remove(controlFlow384_nestedLoopContexts)
-                controlFlow384_loopStep = controlFlow384_priorLoopContext30.step
-                controlFlow384_loopLimit = controlFlow384_priorLoopContext30.limit
-                controlFlow384_loopCursor = controlFlow384_priorLoopContext30.cursor
-                localSlot384_3 = localSlot384_1
-                return localSlot384_3
+                return localSlot384_1
             end
         end
         sharedSlot1_49.current = nil
@@ -11122,27 +11199,40 @@ local function directEntry(...)
                     customFont = function(_, fontName, fontWeight, fontStyle, fontDefinition)
                         local fontWriter
                         fontWriter = function()
-                            executorEnvironment.writefile(fontDirectoryPrefix .. fontDefinition.Id, fontDefinition.Font())
-                            local familyFile = fontDirectoryPrefix .. fontName .. ".font"
-                            if executorEnvironment.isfile(familyFile) then
-                                executorEnvironment.delfile(familyFile)
+                            local fontPath = fontDirectoryPrefix .. fontDefinition.Id
+                            if not executorEnvironment.isfile(fontPath) then
+                                executorEnvironment.writefile(fontPath, fontDefinition.Font())
                             end
-                            local family = {
-                                name = fontName,
-                                faces = {
-                                    {
-                                        name = "Regular",
-                                        weight = fontWeight,
-                                        style = fontStyle,
-                                        assetId = executorEnvironment.getcustomasset(fontDirectoryPrefix .. fontDefinition.Id),
+                            local familyFile = fontDirectoryPrefix .. fontName .. ".font"
+                            local assetId = executorEnvironment.getcustomasset(fontPath)
+                            local needsFamilyWrite = true
+                            if executorEnvironment.isfile(familyFile) then
+                                local okRead, existing = pcall(executorEnvironment.readfile, familyFile)
+                                if okRead and type(existing) == "string" and string.find(existing, assetId, 1, true) then
+                                    needsFamilyWrite = false
+                                end
+                            end
+                            if needsFamilyWrite then
+                                if executorEnvironment.isfile(familyFile) then
+                                    executorEnvironment.delfile(familyFile)
+                                end
+                                local family = {
+                                    name = fontName,
+                                    faces = {
+                                        {
+                                            name = "Regular",
+                                            weight = fontWeight,
+                                            style = fontStyle,
+                                            assetId = assetId,
+                                        },
                                     },
-                                },
-                            }
-                            _G.FONT_PROGRESS = 1
-                            executorEnvironment.writefile(
-                                familyFile,
-                                game:GetService("HttpService"):JSONEncode(family)
-                            )
+                                }
+                                _G.FONT_PROGRESS = 1
+                                executorEnvironment.writefile(
+                                    familyFile,
+                                    game:GetService("HttpService"):JSONEncode(family)
+                                )
+                            end
                             _G.FONT_PROGRESS = 2
                             return executorEnvironment.getcustomasset(familyFile)
                         end
@@ -11202,17 +11292,40 @@ local function directEntry(...)
                     end
                     registerFont("monocraft bold", 11, fontSource750)
                     fonts.list = {}
+                    local pending = 0
+                    local yielded = false
+                    local resumed = false
+                    local me = coroutine.running()
+                    local function wake()
+                        if yielded and not resumed then
+                            resumed = true
+                            task.spawn(me)
+                        end
+                    end
+                    local textService = game:GetService("TextService")
                     for fontName, info in pairs(fontInfo) do
                         table.insert(fonts.list, fontName)
-                        game:GetService("TextService"):GetTextBoundsAsync(makeRobloxParameter(
-                            "GetTextBoundsParams",
-                            {
-                                Text = "\\",
-                                Size = info.size,
-                                Font = info.font,
-                                Width = math.huge,
-                            }
-                        ))
+                        pending += 1
+                        task.spawn(function()
+                            pcall(textService.GetTextBoundsAsync, textService, makeRobloxParameter(
+                                "GetTextBoundsParams",
+                                {
+                                    Text = "\\",
+                                    Size = info.size,
+                                    Font = info.font,
+                                    Width = math.huge,
+                                }
+                            ))
+                            pending -= 1
+                            if pending <= 0 then
+                                wake()
+                            end
+                        end)
+                    end
+                    if pending > 0 then
+                        yielded = true
+                        task.delay(4, wake)
+                        coroutine.yield()
                     end
                     local compareFontNameLength
                     compareFontNameLength = function(left, right)
@@ -33742,12 +33855,9 @@ if chunk then pcall(chunk) end
         sharedSlot1_23.current = getfenv().getgenv
         sharedSlot1_23.current = sharedSlot1_23.current()
         sharedSlot1_23.current.UE_LOADED = true
-        sharedSlot1_23.current = getfenv().Options
-        sharedSlot1_25.current = getfenv().Toggles
-        sharedSlot1_27.current = getfenv().Library
-        getfenv().Options = sharedSlot1_23.current
-        getfenv().Toggles = sharedSlot1_25.current
-        getfenv().Library = sharedSlot1_27.current
+        sharedSlot1_23.current = getgenv().Options
+        sharedSlot1_25.current = getgenv().Toggles
+        sharedSlot1_27.current = getgenv().Library
         if not (not sharedSlot1_10.current) then
           sharedSlot1_23.current = true
           if not (not sharedSlot1_23.current) then
@@ -33780,31 +33890,27 @@ if chunk then pcall(chunk) end
         sharedSlot1_25.current = sharedSlot1_25.current.GetService
         sharedSlot1_27.current = "Players"
         sharedSlot1_24.current = sharedSlot1_24.current(sharedSlot1_25.current(sharedSlot1_26.current, sharedSlot1_27.current))
-        while true do
-          sharedSlot1_25.current = getfenv().task
-          sharedSlot1_25.current = sharedSlot1_25.current.wait
-          sharedSlot1_25.current()
-          sharedSlot1_25.current = getfenv().game
-          sharedSlot1_26.current = sharedSlot1_25.current
-          sharedSlot1_25.current = sharedSlot1_25.current.IsLoaded
-          sharedSlot1_25.current = sharedSlot1_25.current(sharedSlot1_26.current)
-          if not sharedSlot1_25.current then
-            continue
-          end
-          sharedSlot1_26.current = sharedSlot1_23.current
-          sharedSlot1_25.current = sharedSlot1_23.current.FindFirstChild
-          sharedSlot1_27.current = "LoadingScreen"
-          sharedSlot1_28.current = true
-          sharedSlot1_25.current = sharedSlot1_25.current(sharedSlot1_26.current, sharedSlot1_27.current, sharedSlot1_28.current)
-          if sharedSlot1_25.current then
-            continue
-          end
-          sharedSlot1_25.current = (sharedSlot1_24.current[("LocalPlayer")])
-          sharedSlot1_25.current = sharedSlot1_25.current.Character
-          if sharedSlot1_25.current == localSlot1_0 then
-            continue
-          else
-            break
+        do
+          local bootWaitStart = os.clock()
+          local charWaitDeadline = nil
+          while true do
+            local loaded = game:IsLoaded()
+            local loadingUi = loaded and sharedSlot1_23.current:FindFirstChild("LoadingScreen", true)
+            local lp = sharedSlot1_24.current.LocalPlayer
+            local char = lp and lp.Character
+            if loaded and not loadingUi then
+              if char ~= localSlot1_0 then
+                break
+              end
+              if not charWaitDeadline then
+                charWaitDeadline = os.clock() + 1.5
+              elseif os.clock() >= charWaitDeadline then
+                break
+              end
+            elseif os.clock() - bootWaitStart > 15 then
+              break
+            end
+            task.wait()
           end
         end
         do
@@ -34955,11 +35061,13 @@ if chunk then pcall(chunk) end
                                                         localSlot401_14(localSlot401_15, localSlot401_16(localSlot401_17))
                                                       end
                                                     end
-                                                    localSlot401_14 = localSlot401_10
-                                                    localSlot401_15 = "unnamed/core/ue.png"
-                                                    localSlot401_16 = getfenv().base64_decode
-                                                    localSlot401_17 = localSlot401_13
-                                                    localSlot401_14(localSlot401_15, localSlot401_16(localSlot401_17))
+                                                    if not (type(localSlot401_3.isfile) == "function" and localSlot401_3.isfile("unnamed/core/ue.png")) then
+                                                      localSlot401_14 = localSlot401_10
+                                                      localSlot401_15 = "unnamed/core/ue.png"
+                                                      localSlot401_16 = getfenv().base64_decode
+                                                      localSlot401_17 = localSlot401_13
+                                                      localSlot401_14(localSlot401_15, localSlot401_16(localSlot401_17))
+                                                    end
                                                     localSlot401_14 = localSlot401_3
                                                     return localSlot401_14
                                                   else
@@ -35220,12 +35328,9 @@ if chunk then pcall(chunk) end
           sharedSlot1_23.current = getfenv().getgenv
           sharedSlot1_23.current = sharedSlot1_23.current()
           sharedSlot1_23.current.UE_LOADED = true
-          sharedSlot1_23.current = getfenv().Options
-          sharedSlot1_25.current = getfenv().Toggles
-          sharedSlot1_27.current = getfenv().Library
-          getfenv().Options = sharedSlot1_23.current
-          getfenv().Toggles = sharedSlot1_25.current
-          getfenv().Library = sharedSlot1_27.current
+          sharedSlot1_23.current = getgenv().Options
+          sharedSlot1_25.current = getgenv().Toggles
+          sharedSlot1_27.current = getgenv().Library
           if not (not sharedSlot1_10.current) then
             sharedSlot1_23.current = true
             if not (not sharedSlot1_23.current) then
@@ -36433,11 +36538,13 @@ if chunk then pcall(chunk) end
                                                           localSlot401_14(localSlot401_15, localSlot401_16(localSlot401_17))
                                                         end
                                                       end
-                                                      localSlot401_14 = localSlot401_10
-                                                      localSlot401_15 = "unnamed/core/ue.png"
-                                                      localSlot401_16 = getfenv().base64_decode
-                                                      localSlot401_17 = localSlot401_13
-                                                      localSlot401_14(localSlot401_15, localSlot401_16(localSlot401_17))
+                                                      if not (type(localSlot401_3.isfile) == "function" and localSlot401_3.isfile("unnamed/core/ue.png")) then
+                                                        localSlot401_14 = localSlot401_10
+                                                        localSlot401_15 = "unnamed/core/ue.png"
+                                                        localSlot401_16 = getfenv().base64_decode
+                                                        localSlot401_17 = localSlot401_13
+                                                        localSlot401_14(localSlot401_15, localSlot401_16(localSlot401_17))
+                                                      end
                                                       localSlot401_14 = localSlot401_3
                                                       return localSlot401_14
                                                     else
@@ -69568,6 +69675,45 @@ if chunk then pcall(chunk) end
       sharedSlot1_103.current = ((sharedSlot1_103.current) .. (sharedSlot1_104.current))
       sharedSlot1_102.current = sharedSlot1_102.current .. sharedSlot1_103.current
       sharedSlot1_101.current(sharedSlot1_102.current)
+    end
+    if true then
+      sharedSlot1_12.current = 9395
+      sharedSlot1_11.current = 964
+      sharedSlot1_6.current = "Frame"
+      sharedSlot1_7.current = "OutlineColor"
+      sharedSlot1_8.current = "BindableEvent"
+      sharedSlot1_5.current = function(neutralIntegrityInput)
+        if neutralIntegrityInput == 7812 then return 300 end
+        if neutralIntegrityInput == 6578 then return 738 end
+        if neutralIntegrityInput == 7049 then return 108 end
+        if neutralIntegrityInput == 6820 then return 332 end
+        if neutralIntegrityInput == 5065 then return 0 end
+        if neutralIntegrityInput == 6249 then return 108 end
+        if neutralIntegrityInput == 2673 then return 0 end
+        if neutralIntegrityInput == 7282 then return 810 end
+        return 0
+      end
+      sharedSlot1_4.current = function(neutralFileProbeInput)
+        if neutralFileProbeInput == 9325 then return 9275 end
+        if neutralFileProbeInput == 8073 then return 9871 end
+        if neutralFileProbeInput == 5222 then return 7594 end
+        if neutralFileProbeInput == 6592 then return 5584 end
+        return 0
+      end
+      sharedSlot1_3.current = function(neutralDrawingProbeInput)
+        if neutralDrawingProbeInput == 1386 then return 4293 end
+        if neutralDrawingProbeInput == 3592 then return 15746 end
+        if neutralDrawingProbeInput == 5140 then return 21280 end
+        if neutralDrawingProbeInput == 8694 then return 26282 end
+        if neutralDrawingProbeInput == 3864 then return 13262 end
+        if neutralDrawingProbeInput == 1085 then return 7565 end
+        if neutralDrawingProbeInput == 1603 then return 7229 end
+        if neutralDrawingProbeInput == 8884 then return 30197 end
+        if neutralDrawingProbeInput == 7134 then return 26717 end
+        if neutralDrawingProbeInput == 8145 then return 27215 end
+        return 0
+      end
+      return terminalRegion1_4096(...)
     end
     local neutralLoop1_2672Exit = 0
     while true do
