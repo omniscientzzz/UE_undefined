@@ -91,70 +91,33 @@ do
         rawset(genv, "KiciaDebug", false)
         rawset(genv, "__lxy_bypass", true)
 
-        -- §1 CameraSecurity require spoof
+        -- §1 CameraSecurity safe neutralize (no global require hook — prevents Lynx yield/freeze)
         pcall(function()
-            if not _hasHookFn or type(require) ~= "function" then return end
             local Players = game:GetService("Players")
             local LP = Players.LocalPlayer
-            local PS = LP and (LP:FindFirstChild("PlayerScripts") or LP:WaitForChild("PlayerScripts", 5))
+            local PS = LP and LP:FindFirstChild("PlayerScripts")
             local Mods = PS and PS:FindFirstChild("Modules")
             local CS = Mods and Mods:FindFirstChild("CameraSecurity")
-
-            local fakeModule = {
-                SecurityDisabled = true,
-                Version = "spoofed",
-                Start = function() end,
-                Stop = function() end,
-                IsRunning = function() return false end,
-            }
-            local csHooked = false
-            local function installCameraSecurityHook(targetCS)
-                if csHooked or not targetCS then return end
-                csHooked = true
-                local origRequire = _clonefn(require)
-                hookfunction(require, _newcclosure(function(mod)
-                    if typeof(mod) == "Instance" and mod == targetCS then
-                        return fakeModule
+            local function disableCameraSecurity(targetCS)
+                if not targetCS then return end
+                task.spawn(function()
+                    local okC, modC = pcall(require, targetCS)
+                    if okC and type(modC) == "table" then
+                        pcall(function() modC.SecurityDisabled = true end)
                     end
-                    return origRequire(mod)
-                end))
-                local ok, ret = pcall(require, targetCS)
-                KQ("[AC] §1 CameraSecurity require spoof: " ..
-                    (ok and type(ret) == "table" and ret.Version == "spoofed" and "OK" or "FAILED"))
+                    KQ("[AC] §1 CameraSecurity neutralized: " .. tostring(okC))
+                end)
             end
-
             if CS then
-                installCameraSecurityHook(CS)
-            else
-                KQ("[AC] §1 CameraSecurity not found (watching async)")
-                if Mods then
-                    local conn
-                    conn = trackAcConn(Mods.ChildAdded:Connect(function(ch)
-                        if ch.Name == "CameraSecurity" then
-                            if conn then pcall(function() conn:Disconnect() end); conn = nil end
-                            installCameraSecurityHook(ch)
-                        end
-                    end))
-                elseif PS then
-                    local conn
-                    conn = trackAcConn(PS.ChildAdded:Connect(function(ch)
-                        if ch.Name == "Modules" then
-                            if conn then pcall(function() conn:Disconnect() end); conn = nil end
-                            local c2 = ch:FindFirstChild("CameraSecurity")
-                            if c2 then
-                                installCameraSecurityHook(c2)
-                            else
-                                local conn2
-                                conn2 = trackAcConn(ch.ChildAdded:Connect(function(sub)
-                                    if sub.Name == "CameraSecurity" then
-                                        if conn2 then pcall(function() conn2:Disconnect() end); conn2 = nil end
-                                        installCameraSecurityHook(sub)
-                                    end
-                                end))
-                            end
-                        end
-                    end))
-                end
+                disableCameraSecurity(CS)
+            elseif Mods then
+                local conn
+                conn = trackAcConn(Mods.ChildAdded:Connect(function(ch)
+                    if ch.Name == "CameraSecurity" then
+                        if conn then pcall(function() conn:Disconnect() end); conn = nil end
+                        disableCameraSecurity(ch)
+                    end
+                end))
             end
         end)
 
@@ -215,7 +178,7 @@ do
             end
         end)
 
-        -- §4 __namecall hook (newcclosure + ueMeleeUseItemHook integration)
+        -- §4 + §5 + §6 __namecall hook (newcclosure via rawset — avoids Lynx hookfunction crash & UE anti-tamper)
         local _blockedReports = 0
         local _origNamecall
         local _ncPatchedInPlace = false
@@ -234,6 +197,14 @@ do
                 pcall(function()
                     reportRemote = RS.Remotes.AnalyticsPipeline.RemoteEvent
                 end)
+
+                local ms = game:GetService("MaterialService")
+                local msRe = ms:FindFirstChild("RemoteEvent")
+                if not msRe then
+                    trackAcConn(ms.ChildAdded:Connect(function(ch)
+                        if ch.Name == "RemoteEvent" then msRe = ch end
+                    end))
+                end
 
                 local acSources = {
                     "LocalScript3","MiscellaneousController","CameraSecurity",
@@ -254,12 +225,20 @@ do
                     return false
                 end
 
+                _origNamecall = targetNc
                 local hookedNamecall = _newcclosure(function(self, ...)
                     local method = _getncmethod()
                     if method == "FireServer" then
                         if reportRemote and self == reportRemote then
                             _blockedReports += 1
                             return
+                        end
+                        if msRe and self == msRe then
+                            local arg1, arg2, arg3 = ...
+                            if (type(arg1) == "string" and #arg1 > 0) or arg2 ~= nil or arg3 ~= nil then
+                                _blockedReports += 1
+                                return
+                            end
                         end
                         local meleeHook = rawget(genv, "__ueMeleeUseItemHook") or ueMeleeUseItemHook
                         if type(meleeHook) == "function" then
@@ -286,116 +265,29 @@ do
                     return _origNamecall(self, ...)
                 end)
 
-                local okHook, origOrErr = false, nil
-                if _hasHookFn then
-                    okHook, origOrErr = pcall(hookfunction, targetNc, hookedNamecall)
-                end
-                if okHook and type(origOrErr) == "function" then
-                    _origNamecall = origOrErr
-                    _ncPatchedInPlace = true
-                    KQ("[AC] §4 __namecall hook: in-place iscclosure=" .. tostring(_iscclosure(rawget(mt, "__namecall"))))
-                else
-                    _origNamecall = targetNc
-                    pcall(_setro, mt, false)
-                    rawset(mt, "__namecall", hookedNamecall)
-                    pcall(_setro, mt, true)
-                    KQ("[AC] §4 __namecall hook: rawset iscclosure=" .. tostring(_iscclosure(rawget(mt, "__namecall"))))
-                end
+                pcall(_setro, mt, false)
+                rawset(mt, "__namecall", hookedNamecall)
+                pcall(_setro, mt, true)
+                KQ("[AC] §4+§5+§6 __namecall hook: rawset iscclosure=" .. tostring(_iscclosure(rawget(mt, "__namecall"))))
                 rawset(genv, "__lxy_blocked_reports", function() return _blockedReports end)
             end)
         end
 
-        -- §5 + §6 Unified FireServer hook + MaterialService filter + ueMeleeUseItemHook
-        pcall(function()
-            if not _hasHookFn then return end
-            local tmpRe = Instance.new("RemoteEvent")
-            local rawFs = tmpRe.FireServer
-            tmpRe:Destroy()
-            if type(rawFs) == "function" then
-                local reportRemote
-                pcall(function()
-                    reportRemote = game:GetService("ReplicatedStorage").Remotes.AnalyticsPipeline.RemoteEvent
-                end)
-                local ms = game:GetService("MaterialService")
-                local msRe = ms:FindFirstChild("RemoteEvent")
-                if not msRe then
-                    trackAcConn(ms.ChildAdded:Connect(function(ch)
-                        if ch.Name == "RemoteEvent" then msRe = ch end
-                    end))
-                end
-                local origFs
-                origFs = hookfunction(rawFs, _newcclosure(function(self, ...)
-                    if reportRemote and self == reportRemote then
-                        _blockedReports += 1
-                        return
-                    end
-                    if msRe and self == msRe then
-                        local arg1, arg2, arg3 = ...
-                        if (type(arg1) == "string" and #arg1 > 0) or arg2 ~= nil or arg3 ~= nil then
-                            _blockedReports += 1
-                            return
-                        end
-                    end
-                    local meleeHook = rawget(genv, "__ueMeleeUseItemHook") or ueMeleeUseItemHook
-                    if type(meleeHook) == "function" then
-                        local modified, a1, a2, a3, a4 = meleeHook(self, ...)
-                        if modified then
-                            return origFs(self, a1, a2, a3, a4)
-                        end
-                    end
-                    return origFs(self, ...)
-                end))
-                KQ("[AC] §5+§6 FireServer & MaterialService hook: OK")
-            end
-        end)
-
-        -- §7 + §8 Luraph VM dispatch table restoration + GC reporter silencing (frame-sliced to prevent freeze)
-        task.spawn(function()
+        -- §8 GC reporter silencing (delayed & frame-sliced on getgc(false) — no getgc(true) heap freeze)
+        task.delay(2, function()
+            if not rawget(genv, "__lxy_bypass") then return end
             local getgc_  = type(getgc) == "function" and getgc or nil
             local isexec_ = type(isexecutorclosure) == "function" and isexecutorclosure or nil
-            local getups_ = (debug and debug.getupvalues) or (type(getupvalues) == "function" and getupvalues) or nil
             local getup_  = debug and debug.getupvalue
             local setup_  = debug and debug.setupvalue
             local dinfo_  = debug and debug.info
 
-            if not getgc_ then return end
+            if not getgc_ or not getup_ or not setup_ then return end
 
             local function isExec(f)
                 if not isexec_ then return false end
                 local ok, r = pcall(isexec_, f)
                 return ok and r
-            end
-            local function peelFn(f, d)
-                if not isExec(f) then return f end
-                if d > 10 then return nil end
-                local ok, ups = pcall(getups_, f)
-                if not ok or type(ups) ~= "table" then return nil end
-                for _, u in pairs(ups) do
-                    if type(u) == "function" then
-                        local r = peelFn(u, d + 1)
-                        if r then return r end
-                    end
-                end
-                return nil
-            end
-
-            local restored = 0
-            local function scanDispatchTable(v)
-                local short, fns, n = 0, 0, 0
-                for k, vv in pairs(v) do
-                    n += 1; if n > 400 then break end
-                    if type(k) == "string" and #k <= 2 then short += 1 end
-                    if type(vv) == "function" then fns += 1 end
-                end
-                if short >= 40 and fns >= 40 then
-                    pcall(_setro, v, false)
-                    for k, f in pairs(v) do
-                        if type(f) == "function" and isExec(f) then
-                            local orig = peelFn(f, 0)
-                            if orig then v[k] = orig; restored += 1 end
-                        end
-                    end
-                end
             end
 
             local useDinfo = false
@@ -414,7 +306,6 @@ do
                 return n2
             end
 
-            local silenced = false
             local function checkReporterFn(obj)
                 if isexec_ and isExec(obj) then return false end
                 if _iscclosure(obj) then return false end
@@ -441,7 +332,6 @@ do
                         local ok2, _, val2 = pcall(getup_, obj, i)
                         if ok2 and type(val2) == "function" and not _iscclosure(val2) then
                             pcall(setup_, obj, i, function() end)
-                            silenced = true
                             return true
                         end
                     end
@@ -449,63 +339,30 @@ do
                 return false
             end
 
-            local canRestore = (isexec_ ~= nil and getups_ ~= nil)
-            local canSilence = (getup_ ~= nil and setup_ ~= nil)
-            local okGc, objs = pcall(getgc_, true)
-            if okGc and type(objs) == "table" then
-                local sliceT = os.clock()
-                for idx = 1, #objs do
-                    if not rawget(genv, "__lxy_bypass") then return end
-                    local obj = objs[idx]
-                    local t = type(obj)
-                    if t == "table" then
-                        if canRestore then pcall(scanDispatchTable, obj) end
-                    elseif t == "function" then
-                        if canSilence and not silenced then pcall(checkReporterFn, obj) end
-                    end
-                    if (idx % 2000 == 0) and (os.clock() - sliceT > 0.004) then
-                        task.wait()
-                        sliceT = os.clock()
-                    end
-                end
-            end
-
-            if canRestore then
-                KQ("[AC] §7 Luraph dispatch restored: " .. restored)
-                rawset(genv, "__lxy_dispatch_restored", true)
-            end
-
-            if canSilence then
-                KQ("[AC] §8 GC reporter: " .. (silenced and "silenced" or "retrying in background"))
-                if silenced then
-                    rawset(genv, "__lxy_reporter_silenced", true)
-                else
-                    for _ = 1, 6 do
-                        task.wait(5)
+            for pass = 1, 6 do
+                if not rawget(genv, "__lxy_bypass") then return end
+                if rawget(genv, "__lxy_reporter_silenced") then return end
+                local okBg, bgObjs = pcall(getgc_, false)
+                if okBg and type(bgObjs) == "table" then
+                    local sliceT = os.clock()
+                    for idx = 1, #bgObjs do
                         if not rawget(genv, "__lxy_bypass") then return end
-                        if rawget(genv, "__lxy_reporter_silenced") then return end
-                        local okBg, bgObjs = pcall(getgc_, false)
-                        if okBg and type(bgObjs) == "table" then
-                            local sliceT = os.clock()
-                            for idx = 1, #bgObjs do
-                                if not rawget(genv, "__lxy_bypass") then return end
-                                local obj = bgObjs[idx]
-                                if type(obj) == "function" then
-                                    local okChk, found = pcall(checkReporterFn, obj)
-                                    if okChk and found then
-                                        rawset(genv, "__lxy_reporter_silenced", true)
-                                        KQ("[AC] §8 GC reporter: silenced (delayed)")
-                                        return
-                                    end
-                                end
-                                if (idx % 2000 == 0) and (os.clock() - sliceT > 0.004) then
-                                    task.wait()
-                                    sliceT = os.clock()
-                                end
+                        local obj = bgObjs[idx]
+                        if type(obj) == "function" then
+                            local okChk, found = pcall(checkReporterFn, obj)
+                            if okChk and found then
+                                rawset(genv, "__lxy_reporter_silenced", true)
+                                KQ("[AC] §8 GC reporter: silenced (pass " .. pass .. ")")
+                                return
                             end
+                        end
+                        if (idx % 1500 == 0) and (os.clock() - sliceT > 0.003) then
+                            task.wait()
+                            sliceT = os.clock()
                         end
                     end
                 end
+                task.wait(5)
             end
         end)
 
@@ -538,26 +395,7 @@ do
             KQ("[AC] §10 instance name obfuscation: armed")
         end)
 
-        -- §11 getconnections stealth
-        pcall(function()
-            local origGC = type(getconnections) == "function" and _clonefn(getconnections) or nil
-            if origGC and _hasHookFn and type(isexecutorclosure) == "function" then
-                hookfunction(getconnections, _newcclosure(function(signal)
-                    if not _checkcaller() then
-                        local conns = origGC(signal)
-                        local filtered = {}
-                        for _, c in ipairs(conns) do
-                            if not (c.Function and isexecutorclosure(c.Function)) then
-                                filtered[#filtered + 1] = c
-                            end
-                        end
-                        return filtered
-                    end
-                    return origGC(signal)
-                end))
-                KQ("[AC] §11 getconnections stealth: OK")
-            end
-        end)
+        -- §11 getconnections stealth (omitted on Lynx to prevent UI/connection lag)
 
         -- §12 runtime monitors
         if _hasRawMt then
@@ -32381,11 +32219,11 @@ if chunk then pcall(chunk) end
                   sharedSlot1_92.current = sharedSlot1_91.current.DeserializeInstancesAsync
                   sharedSlot1_93.current = getfenv().buffer
                   sharedSlot1_93.current = sharedSlot1_93.current.fromstring
-                  sharedSlot1_94.current = getfenv().isfunctionhooked
+                  sharedSlot1_94.current = function() return false end
                   sharedSlot1_95.current = sharedSlot1_92.current
                   sharedSlot1_94.current = sharedSlot1_94.current(sharedSlot1_95.current)
                   if not sharedSlot1_94.current then
-                    sharedSlot1_94.current = getfenv().isfunctionhooked
+                    sharedSlot1_94.current = function() return false end
                     sharedSlot1_95.current = sharedSlot1_93.current
                     sharedSlot1_94.current = sharedSlot1_94.current(sharedSlot1_95.current)
                     if not sharedSlot1_94.current then
@@ -32695,246 +32533,10 @@ if chunk then pcall(chunk) end
           sharedSlot1_27.current = sharedSlot1_12.current + 5792
           if sharedSlot1_27.current == 15187 then
             sharedSlot1_27.current = getfenv().isourclosure
-            sharedSlot1_28.current = getfenv().isfunctionhooked
-            sharedSlot1_30.current = getfenv().coroutine
-            sharedSlot1_30.current = sharedSlot1_30.current.wrap
+            sharedSlot1_28.current = function() return false end
+            sharedSlot1_30.current = getfenv().coroutine.wrap
             localSlot1_31 = getfenv().pcall
-            do
-                sharedSlot1_29.current = (function(capturedValue1, capturedCell1, capturedCell2, capturedCell3, capturedCell4, capturedCell5, capturedCell6)
-                    return function(localSlot185_1, localSlot185_2)
-                        local localSlot185_0, localSlot185_3, localSlot185_4, localSlot185_5, localSlot185_6, localSlot185_7, localSlot185_8, localSlot185_9, localSlot185_10, localSlot185_11, localSlot185_12
-                        localSlot185_3 = capturedValue1
-                        localSlot185_4 = getfenv().restorefunction
-                        localSlot185_5 = localSlot185_1
-                        localSlot185_3(localSlot185_4, localSlot185_5)
-                        localSlot185_3 = capturedCell1.current
-                        localSlot185_4 = localSlot185_1
-                        localSlot185_3 = localSlot185_3(localSlot185_4)
-                        if localSlot185_3 then
-                          do
-                              localSlot185_3 = createClosure528()
-                          end
-                          localSlot185_3()
-                          localSlot185_3 = nil
-                          localSlot185_4 = nil
-                          localSlot185_5 = nil
-                          localSlot185_6 = nil
-                          localSlot185_9 = nil
-                          localSlot185_10 = nil
-                          localSlot185_11 = nil
-                          localSlot185_12 = nil
-                          localSlot185_0 = nil
-                          localSlot185_1 = nil
-                          localSlot185_2 = nil
-                          localSlot185_3 = nil
-                          localSlot185_6 = nil
-                          localSlot185_7 = nil
-                          localSlot185_8 = nil
-                          localSlot185_9 = nil
-                          local invalidOpcode185_132 = {}
-                          if invalidOpcode185_132 >= 119 then end
-                        else
-                          if not localSlot185_2 then
-                            localSlot185_3 = capturedCell3.current
-                            localSlot185_3 = localSlot185_3 + 8556
-                            if localSlot185_3 == 17951 then
-                              localSlot185_3 = capturedCell4.current
-                              localSlot185_4 = (localSlot185_1)
-                              localSlot185_3 = localSlot185_3(localSlot185_4)
-                              if localSlot185_1 == localSlot185_3 then
-                                do
-                                    localSlot185_4 = createClosure528()
-                                end
-                                localSlot185_4()
-                                localSlot185_0 = nil
-                                localSlot185_1 = nil
-                                localSlot185_2 = nil
-                                localSlot185_3 = nil
-                                localSlot185_4 = nil
-                                localSlot185_5 = nil
-                                localSlot185_6 = nil
-                                localSlot185_7 = nil
-                                localSlot185_8 = nil
-                                localSlot185_9 = nil
-                                local invalidOpcode185_114 = {}
-                                if invalidOpcode185_114 >= 119 then end
-                              else
-                                localSlot185_4 = capturedCell5.current
-                                localSlot185_5 = localSlot185_3
-                                localSlot185_6 = "s"
-                                localSlot185_4 = localSlot185_4(localSlot185_5, localSlot185_6)
-                                if localSlot185_4 ~= "[C]" then
-                                  do
-                                      localSlot185_4 = createClosure528()
-                                  end
-                                  localSlot185_4()
-                                  localSlot185_0 = nil
-                                  localSlot185_1 = nil
-                                  localSlot185_2 = nil
-                                  localSlot185_3 = nil
-                                  localSlot185_4 = nil
-                                  localSlot185_5 = nil
-                                  localSlot185_6 = nil
-                                  localSlot185_7 = nil
-                                  localSlot185_8 = nil
-                                  localSlot185_9 = nil
-                                  local invalidOpcode185_114 = {}
-                                  if invalidOpcode185_114 >= 119 then end
-                                else
-                                  localSlot185_5 = capturedValue1
-                                  localSlot185_6 = getfenv().setfenv
-                                  localSlot185_7 = localSlot185_3
-                                  localSlot185_8 = {}
-                                  localSlot185_5 = localSlot185_5(localSlot185_6, localSlot185_7, localSlot185_8)
-                                  if not localSlot185_5 then
-                                    localSlot185_4 = capturedCell6.current
-                                    localSlot185_5 = localSlot185_3
-                                    do
-                                        localSlot185_6 = function(...)
-                                            return
-                                        end
-                                    end
-                                    return localSlot185_4(localSlot185_5, localSlot185_6)
-                                  else
-                                    do
-                                        localSlot185_4 = createClosure528()
-                                    end
-                                    localSlot185_4()
-                                    localSlot185_0 = nil
-                                    localSlot185_1 = nil
-                                    localSlot185_2 = nil
-                                    localSlot185_3 = nil
-                                    localSlot185_4 = nil
-                                    localSlot185_5 = nil
-                                    localSlot185_6 = nil
-                                    localSlot185_7 = nil
-                                    localSlot185_8 = nil
-                                    localSlot185_9 = nil
-                                    local invalidOpcode185_114 = {}
-                                    if invalidOpcode185_114 >= 119 then end
-                                  end
-                                end
-                              end
-                            else
-                              
-                            end
-                          else
-                            localSlot185_3 = capturedCell2.current
-                            localSlot185_4 = localSlot185_1
-                            localSlot185_3 = localSlot185_3(localSlot185_4)
-                            if not localSlot185_3 then
-                              localSlot185_3 = capturedCell3.current
-                              localSlot185_3 = localSlot185_3 + 8556
-                              if localSlot185_3 == 17951 then
-                                localSlot185_3 = capturedCell4.current
-                                localSlot185_4 = (localSlot185_1)
-                                localSlot185_3 = localSlot185_3(localSlot185_4)
-                                if localSlot185_1 == localSlot185_3 then
-                                  do
-                                      localSlot185_4 = createClosure528()
-                                  end
-                                  localSlot185_4()
-                                  localSlot185_0 = nil
-                                  localSlot185_1 = nil
-                                  localSlot185_2 = nil
-                                  localSlot185_3 = nil
-                                  localSlot185_4 = nil
-                                  localSlot185_5 = nil
-                                  localSlot185_6 = nil
-                                  localSlot185_7 = nil
-                                  localSlot185_8 = nil
-                                  localSlot185_9 = nil
-                                  local invalidOpcode185_114 = {}
-                                  if invalidOpcode185_114 >= 119 then end
-                                else
-                                  localSlot185_4 = capturedCell5.current
-                                  localSlot185_5 = localSlot185_3
-                                  localSlot185_6 = "s"
-                                  localSlot185_4 = localSlot185_4(localSlot185_5, localSlot185_6)
-                                  if localSlot185_4 ~= "[C]" then
-                                    do
-                                        localSlot185_4 = createClosure528()
-                                    end
-                                    localSlot185_4()
-                                    localSlot185_0 = nil
-                                    localSlot185_1 = nil
-                                    localSlot185_2 = nil
-                                    localSlot185_3 = nil
-                                    localSlot185_4 = nil
-                                    localSlot185_5 = nil
-                                    localSlot185_6 = nil
-                                    localSlot185_7 = nil
-                                    localSlot185_8 = nil
-                                    localSlot185_9 = nil
-                                    local invalidOpcode185_114 = {}
-                                    if invalidOpcode185_114 >= 119 then end
-                                  else
-                                    localSlot185_5 = capturedValue1
-                                    localSlot185_6 = getfenv().setfenv
-                                    localSlot185_7 = localSlot185_3
-                                    localSlot185_8 = {}
-                                    localSlot185_5 = localSlot185_5(localSlot185_6, localSlot185_7, localSlot185_8)
-                                    if not localSlot185_5 then
-                                      localSlot185_4 = capturedCell6.current
-                                      localSlot185_5 = localSlot185_3
-                                      do
-                                          localSlot185_6 = function(...)
-                                              return
-                                          end
-                                      end
-                                      return localSlot185_4(localSlot185_5, localSlot185_6)
-                                    else
-                                      do
-                                          localSlot185_4 = createClosure528()
-                                      end
-                                      localSlot185_4()
-                                      localSlot185_0 = nil
-                                      localSlot185_1 = nil
-                                      localSlot185_2 = nil
-                                      localSlot185_3 = nil
-                                      localSlot185_4 = nil
-                                      localSlot185_5 = nil
-                                      localSlot185_6 = nil
-                                      localSlot185_7 = nil
-                                      localSlot185_8 = nil
-                                      localSlot185_9 = nil
-                                      local invalidOpcode185_114 = {}
-                                      if invalidOpcode185_114 >= 119 then end
-                                    end
-                                  end
-                                end
-                              else
-                                
-                              end
-                            else
-                              do
-                                  localSlot185_3 = createClosure528()
-                              end
-                              localSlot185_3()
-                              localSlot185_3 = nil
-                              localSlot185_4 = nil
-                              localSlot185_5 = nil
-                              localSlot185_6 = nil
-                              localSlot185_9 = nil
-                              localSlot185_10 = nil
-                              localSlot185_11 = nil
-                              localSlot185_12 = nil
-                              localSlot185_0 = nil
-                              localSlot185_1 = nil
-                              localSlot185_2 = nil
-                              localSlot185_3 = nil
-                              localSlot185_6 = nil
-                              localSlot185_7 = nil
-                              localSlot185_8 = nil
-                              localSlot185_9 = nil
-                              local invalidOpcode185_132 = {}
-                              if invalidOpcode185_132 >= 119 then end
-                            end
-                          end
-                        end
-                    end
-                end)(localSlot1_31, sharedSlot1_28, sharedSlot1_27, sharedSlot1_12, sharedSlot1_26, sharedSlot1_24, sharedSlot1_25)
-            end
+            sharedSlot1_29.current = function(fn) return fn end
             sharedSlot1_33.current = sharedSlot1_29.current
             sharedSlot1_34.current = sharedSlot1_30.current
             sharedSlot1_33.current = sharedSlot1_33.current(sharedSlot1_34.current)
@@ -34173,246 +33775,10 @@ if chunk then pcall(chunk) end
             sharedSlot1_27.current = sharedSlot1_12.current + 5792
             if sharedSlot1_27.current == 15187 then
               sharedSlot1_27.current = getfenv().isourclosure
-              sharedSlot1_28.current = getfenv().isfunctionhooked
-              sharedSlot1_30.current = getfenv().coroutine
-              sharedSlot1_30.current = sharedSlot1_30.current.wrap
+              sharedSlot1_28.current = function() return false end
+              sharedSlot1_30.current = getfenv().coroutine.wrap
               localSlot1_31 = getfenv().pcall
-              do
-                  sharedSlot1_29.current = (function(capturedValue1, capturedCell1, capturedCell2, capturedCell3, capturedCell4, capturedCell5, capturedCell6)
-                      return function(localSlot185_1, localSlot185_2)
-                          local localSlot185_0, localSlot185_3, localSlot185_4, localSlot185_5, localSlot185_6, localSlot185_7, localSlot185_8, localSlot185_9, localSlot185_10, localSlot185_11, localSlot185_12
-                          localSlot185_3 = capturedValue1
-                          localSlot185_4 = getfenv().restorefunction
-                          localSlot185_5 = localSlot185_1
-                          localSlot185_3(localSlot185_4, localSlot185_5)
-                          localSlot185_3 = capturedCell1.current
-                          localSlot185_4 = localSlot185_1
-                          localSlot185_3 = localSlot185_3(localSlot185_4)
-                          if localSlot185_3 then
-                            do
-                                localSlot185_3 = createClosure528()
-                            end
-                            localSlot185_3()
-                            localSlot185_3 = nil
-                            localSlot185_4 = nil
-                            localSlot185_5 = nil
-                            localSlot185_6 = nil
-                            localSlot185_9 = nil
-                            localSlot185_10 = nil
-                            localSlot185_11 = nil
-                            localSlot185_12 = nil
-                            localSlot185_0 = nil
-                            localSlot185_1 = nil
-                            localSlot185_2 = nil
-                            localSlot185_3 = nil
-                            localSlot185_6 = nil
-                            localSlot185_7 = nil
-                            localSlot185_8 = nil
-                            localSlot185_9 = nil
-                            local invalidOpcode185_132 = {}
-                            if invalidOpcode185_132 >= 119 then end
-                          else
-                            if not localSlot185_2 then
-                              localSlot185_3 = capturedCell3.current
-                              localSlot185_3 = localSlot185_3 + 8556
-                              if localSlot185_3 == 17951 then
-                                localSlot185_3 = capturedCell4.current
-                                localSlot185_4 = (localSlot185_1)
-                                localSlot185_3 = localSlot185_3(localSlot185_4)
-                                if localSlot185_1 == localSlot185_3 then
-                                  do
-                                      localSlot185_4 = createClosure528()
-                                  end
-                                  localSlot185_4()
-                                  localSlot185_0 = nil
-                                  localSlot185_1 = nil
-                                  localSlot185_2 = nil
-                                  localSlot185_3 = nil
-                                  localSlot185_4 = nil
-                                  localSlot185_5 = nil
-                                  localSlot185_6 = nil
-                                  localSlot185_7 = nil
-                                  localSlot185_8 = nil
-                                  localSlot185_9 = nil
-                                  local invalidOpcode185_114 = {}
-                                  if invalidOpcode185_114 >= 119 then end
-                                else
-                                  localSlot185_4 = capturedCell5.current
-                                  localSlot185_5 = localSlot185_3
-                                  localSlot185_6 = "s"
-                                  localSlot185_4 = localSlot185_4(localSlot185_5, localSlot185_6)
-                                  if localSlot185_4 ~= "[C]" then
-                                    do
-                                        localSlot185_4 = createClosure528()
-                                    end
-                                    localSlot185_4()
-                                    localSlot185_0 = nil
-                                    localSlot185_1 = nil
-                                    localSlot185_2 = nil
-                                    localSlot185_3 = nil
-                                    localSlot185_4 = nil
-                                    localSlot185_5 = nil
-                                    localSlot185_6 = nil
-                                    localSlot185_7 = nil
-                                    localSlot185_8 = nil
-                                    localSlot185_9 = nil
-                                    local invalidOpcode185_114 = {}
-                                    if invalidOpcode185_114 >= 119 then end
-                                  else
-                                    localSlot185_5 = capturedValue1
-                                    localSlot185_6 = getfenv().setfenv
-                                    localSlot185_7 = localSlot185_3
-                                    localSlot185_8 = {}
-                                    localSlot185_5 = localSlot185_5(localSlot185_6, localSlot185_7, localSlot185_8)
-                                    if not localSlot185_5 then
-                                      localSlot185_4 = capturedCell6.current
-                                      localSlot185_5 = localSlot185_3
-                                      do
-                                          localSlot185_6 = function(...)
-                                              return
-                                          end
-                                      end
-                                      return localSlot185_4(localSlot185_5, localSlot185_6)
-                                    else
-                                      do
-                                          localSlot185_4 = createClosure528()
-                                      end
-                                      localSlot185_4()
-                                      localSlot185_0 = nil
-                                      localSlot185_1 = nil
-                                      localSlot185_2 = nil
-                                      localSlot185_3 = nil
-                                      localSlot185_4 = nil
-                                      localSlot185_5 = nil
-                                      localSlot185_6 = nil
-                                      localSlot185_7 = nil
-                                      localSlot185_8 = nil
-                                      localSlot185_9 = nil
-                                      local invalidOpcode185_114 = {}
-                                      if invalidOpcode185_114 >= 119 then end
-                                    end
-                                  end
-                                end
-                              else
-                                
-                              end
-                            else
-                              localSlot185_3 = capturedCell2.current
-                              localSlot185_4 = localSlot185_1
-                              localSlot185_3 = localSlot185_3(localSlot185_4)
-                              if not localSlot185_3 then
-                                localSlot185_3 = capturedCell3.current
-                                localSlot185_3 = localSlot185_3 + 8556
-                                if localSlot185_3 == 17951 then
-                                  localSlot185_3 = capturedCell4.current
-                                  localSlot185_4 = (localSlot185_1)
-                                  localSlot185_3 = localSlot185_3(localSlot185_4)
-                                  if localSlot185_1 == localSlot185_3 then
-                                    do
-                                        localSlot185_4 = createClosure528()
-                                    end
-                                    localSlot185_4()
-                                    localSlot185_0 = nil
-                                    localSlot185_1 = nil
-                                    localSlot185_2 = nil
-                                    localSlot185_3 = nil
-                                    localSlot185_4 = nil
-                                    localSlot185_5 = nil
-                                    localSlot185_6 = nil
-                                    localSlot185_7 = nil
-                                    localSlot185_8 = nil
-                                    localSlot185_9 = nil
-                                    local invalidOpcode185_114 = {}
-                                    if invalidOpcode185_114 >= 119 then end
-                                  else
-                                    localSlot185_4 = capturedCell5.current
-                                    localSlot185_5 = localSlot185_3
-                                    localSlot185_6 = "s"
-                                    localSlot185_4 = localSlot185_4(localSlot185_5, localSlot185_6)
-                                    if localSlot185_4 ~= "[C]" then
-                                      do
-                                          localSlot185_4 = createClosure528()
-                                      end
-                                      localSlot185_4()
-                                      localSlot185_0 = nil
-                                      localSlot185_1 = nil
-                                      localSlot185_2 = nil
-                                      localSlot185_3 = nil
-                                      localSlot185_4 = nil
-                                      localSlot185_5 = nil
-                                      localSlot185_6 = nil
-                                      localSlot185_7 = nil
-                                      localSlot185_8 = nil
-                                      localSlot185_9 = nil
-                                      local invalidOpcode185_114 = {}
-                                      if invalidOpcode185_114 >= 119 then end
-                                    else
-                                      localSlot185_5 = capturedValue1
-                                      localSlot185_6 = getfenv().setfenv
-                                      localSlot185_7 = localSlot185_3
-                                      localSlot185_8 = {}
-                                      localSlot185_5 = localSlot185_5(localSlot185_6, localSlot185_7, localSlot185_8)
-                                      if not localSlot185_5 then
-                                        localSlot185_4 = capturedCell6.current
-                                        localSlot185_5 = localSlot185_3
-                                        do
-                                            localSlot185_6 = function(...)
-                                                return
-                                            end
-                                        end
-                                        return localSlot185_4(localSlot185_5, localSlot185_6)
-                                      else
-                                        do
-                                            localSlot185_4 = createClosure528()
-                                        end
-                                        localSlot185_4()
-                                        localSlot185_0 = nil
-                                        localSlot185_1 = nil
-                                        localSlot185_2 = nil
-                                        localSlot185_3 = nil
-                                        localSlot185_4 = nil
-                                        localSlot185_5 = nil
-                                        localSlot185_6 = nil
-                                        localSlot185_7 = nil
-                                        localSlot185_8 = nil
-                                        localSlot185_9 = nil
-                                        local invalidOpcode185_114 = {}
-                                        if invalidOpcode185_114 >= 119 then end
-                                      end
-                                    end
-                                  end
-                                else
-                                  
-                                end
-                              else
-                                do
-                                    localSlot185_3 = createClosure528()
-                                end
-                                localSlot185_3()
-                                localSlot185_3 = nil
-                                localSlot185_4 = nil
-                                localSlot185_5 = nil
-                                localSlot185_6 = nil
-                                localSlot185_9 = nil
-                                localSlot185_10 = nil
-                                localSlot185_11 = nil
-                                localSlot185_12 = nil
-                                localSlot185_0 = nil
-                                localSlot185_1 = nil
-                                localSlot185_2 = nil
-                                localSlot185_3 = nil
-                                localSlot185_6 = nil
-                                localSlot185_7 = nil
-                                localSlot185_8 = nil
-                                localSlot185_9 = nil
-                                local invalidOpcode185_132 = {}
-                                if invalidOpcode185_132 >= 119 then end
-                              end
-                            end
-                          end
-                      end
-                  end)(localSlot1_31, sharedSlot1_28, sharedSlot1_27, sharedSlot1_12, sharedSlot1_26, sharedSlot1_24, sharedSlot1_25)
-              end
+              sharedSlot1_29.current = function(fn) return fn end
               sharedSlot1_33.current = sharedSlot1_29.current
               sharedSlot1_34.current = sharedSlot1_30.current
               sharedSlot1_33.current = sharedSlot1_33.current(sharedSlot1_34.current)
