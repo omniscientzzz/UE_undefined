@@ -22110,7 +22110,7 @@ local function directEntry(...)
         sharedSlot1_96.current = "exploits_aim_speed"
         sharedSlot1_97.current = {}
         sharedSlot1_97.current.Text = "aim speed override"
-        sharedSlot1_97.current.Tooltip = "scales ADS (aim down sights) speed"
+        sharedSlot1_97.current.Tooltip = "scales Sniper ADS (aim down sights) speed"
         sharedSlot1_97.current.Default = false
         sharedSlot1_94.current(sharedSlot1_95.current, sharedSlot1_96.current, sharedSlot1_97.current)
         sharedSlot1_95.current = sharedSlot1_93.current
@@ -22127,22 +22127,35 @@ local function directEntry(...)
         sharedSlot1_94.current(sharedSlot1_95.current, sharedSlot1_96.current, sharedSlot1_97.current)
         local exploits_cooldowns = function()
             local env = getfenv()
+            local gEnv = (type(getgenv) == "function" and getgenv()) or env
             local players = game:GetService("Players")
+            local rs = game:GetService("ReplicatedStorage")
+            local myGen = runtimeGeneration
+            local function isAlive()
+                return not runtimeTeardownStarted and runtimeEnvironment.__UEDEOBF_GENERATION == myGen
+            end
             local function flag_on(flag)
-                local container = env.Toggles
+                local container = env.Toggles or (type(gEnv) == "table" and gEnv.Toggles)
                 local element = container and container[flag]
                 return element and element.Value == true or false
             end
             local function flag_value(flag)
-                local container = env.Options
+                local container = env.Options or (type(gEnv) == "table" and gEnv.Options)
                 local element = container and container[flag]
                 if element then
                     return element.Value
                 end
                 return nil
             end
+            local function get_item_library()
+                local modules = rs:FindFirstChild("Modules")
+                local ilMod = modules and modules:FindFirstChild("ItemLibrary")
+                if not ilMod then return nil end
+                local ok, il = pcall(require, ilMod)
+                return (ok and type(il) == "table") and il or nil
+            end
             local function controller()
-                local cached = getgenv().__fe_fighter_controller
+                local cached = type(gEnv) == "table" and gEnv.__fe_fighter_controller
                 if cached then
                     return cached
                 end
@@ -22151,7 +22164,7 @@ local function directEntry(...)
                 local controllers = player_scripts and player_scripts:FindFirstChild("Controllers")
                 local module = controllers and controllers:FindFirstChild("FighterController")
                 if not module then
-                    local modules = game:GetService("ReplicatedStorage"):FindFirstChild("Modules")
+                    local modules = rs:FindFirstChild("Modules")
                     module = modules and modules:FindFirstChild("FighterController")
                 end
                 if not module then
@@ -22161,58 +22174,144 @@ local function directEntry(...)
                 if not ok or type(loaded) ~= "table" then
                     return nil
                 end
-                getgenv().__fe_fighter_controller = loaded
+                if type(gEnv) == "table" then
+                    gEnv.__fe_fighter_controller = loaded
+                end
                 return loaded
             end
-            local melee_base = {}
-            local dash_base = {}
-            local aim_speed_base = {}
-            task.spawn(function()
-                while true do
-                    task.wait(0.1)
-                    local loaded = controller()
-                    local fighter = loaded and loaded.LocalFighter
-                    local items = fighter and fighter.Items
-                    if type(items) == "table" then
-                        local melee_on = flag_on("exploits_melee_cooldown")
-                        local melee_scale = (tonumber(flag_value("exploits_melee_cooldown_value")) or 35) / 100
-                        local dash_on = flag_on("exploits_dash_cooldown")
-                        local dash_scale = (tonumber(flag_value("exploits_dash_cooldown_value")) or 35) / 100
-                        local aim_speed_on = flag_on("exploits_aim_speed")
-                        local aim_speed_scale = (tonumber(flag_value("exploits_aim_speed_value")) or 100) / 100
-                        if melee_scale > 1 then
-                            melee_scale = 1
+            local baseStore = type(gEnv) == "table" and rawget(gEnv, "__ue_item_info_base") or nil
+            if type(baseStore) ~= "table" or type(baseStore.byInfo) ~= "table" or type(baseStore.byName) ~= "table" then
+                baseStore = {
+                    byInfo = setmetatable({}, { __mode = "k" }),
+                    byName = {},
+                }
+                if type(gEnv) == "table" then
+                    gEnv.__ue_item_info_base = baseStore
+                end
+            end
+            local touchedInfos = setmetatable({}, { __mode = "k" })
+            local function get_or_record_base(info, itemName)
+                if type(info) ~= "table" then return nil end
+                local entry = baseStore.byInfo[info]
+                if entry ~= nil then
+                    if itemName ~= nil and baseStore.byName[itemName] == nil then
+                        baseStore.byName[itemName] = entry
+                    end
+                    return entry
+                end
+                if itemName ~= nil and baseStore.byName[itemName] ~= nil then
+                    entry = baseStore.byName[itemName]
+                    baseStore.byInfo[info] = entry
+                    return entry
+                end
+                entry = {
+                    AttackCooldown = type(info.AttackCooldown) == "number" and info.AttackCooldown or nil,
+                    DashCooldown = type(info.DashCooldown) == "number" and info.DashCooldown or nil,
+                    AimSpeed = type(info.AimSpeed) == "number" and info.AimSpeed or nil,
+                }
+                baseStore.byInfo[info] = entry
+                if itemName ~= nil then
+                    baseStore.byName[itemName] = entry
+                end
+                return entry
+            end
+            local function apply_to_info(info, itemName, melee_on, melee_scale, dash_on, dash_scale, aim_speed_on, aim_speed_scale)
+                if type(info) ~= "table" then return end
+                local base = get_or_record_base(info, itemName)
+                if not base then return end
+                touchedInfos[info] = base
+                if (info.Type == "Melee" or info.Class == "Melee" or itemName == "Knife") and type(base.AttackCooldown) == "number" then
+                    local target = melee_on and (base.AttackCooldown * melee_scale) or base.AttackCooldown
+                    if info.AttackCooldown ~= target then
+                        info.AttackCooldown = target
+                    end
+                end
+                if type(base.DashCooldown) == "number" then
+                    local target = dash_on and (base.DashCooldown * dash_scale) or base.DashCooldown
+                    if info.DashCooldown ~= target then
+                        info.DashCooldown = target
+                    end
+                end
+                if type(base.AimSpeed) == "number" then
+                    local isSniper = (itemName == "Sniper" or info.Name == "Sniper")
+                    local target = (aim_speed_on and isSniper) and (base.AimSpeed * aim_speed_scale) or base.AimSpeed
+                    if info.AimSpeed ~= target then
+                        info.AimSpeed = target
+                    end
+                end
+            end
+            local function restore_all_bases()
+                for info, base in pairs(touchedInfos) do
+                    if type(info) == "table" and type(base) == "table" then
+                        if type(base.AttackCooldown) == "number" then
+                            info.AttackCooldown = base.AttackCooldown
                         end
-                        if dash_scale > 1 then
-                            dash_scale = 1
+                        if type(base.DashCooldown) == "number" then
+                            info.DashCooldown = base.DashCooldown
                         end
-                        if aim_speed_scale < 0.01 then
-                            aim_speed_scale = 0.01
-                        end
-                        for _, item in ipairs(items) do
-                            local info = item.Info
-                            if type(info) == "table" then
-                                if (info.Type == "Melee" or item.Name == "Knife") and type(info.AttackCooldown) == "number" then
-                                    if melee_base[item] == nil then
-                                        melee_base[item] = info.AttackCooldown
-                                    end
-                                    info.AttackCooldown = melee_on and melee_base[item] * melee_scale or melee_base[item]
-                                end
-                                if type(info.DashCooldown) == "number" then
-                                    if dash_base[item] == nil then
-                                        dash_base[item] = info.DashCooldown
-                                    end
-                                    info.DashCooldown = dash_on and dash_base[item] * dash_scale or dash_base[item]
-                                end
-                                if type(info.AimSpeed) == "number" then
-                                    if aim_speed_base[item] == nil then
-                                        aim_speed_base[item] = info.AimSpeed
-                                    end
-                                    info.AimSpeed = aim_speed_on and aim_speed_base[item] * aim_speed_scale or aim_speed_base[item]
-                                end
-                            end
+                        if type(base.AimSpeed) == "number" then
+                            info.AimSpeed = base.AimSpeed
                         end
                     end
+                end
+            end
+            local function sync_all()
+                if not isAlive() then return end
+                local melee_on = flag_on("exploits_melee_cooldown")
+                local melee_scale = math.clamp((tonumber(flag_value("exploits_melee_cooldown_value")) or 35) / 100, 0, 1)
+                local dash_on = flag_on("exploits_dash_cooldown")
+                local dash_scale = math.clamp((tonumber(flag_value("exploits_dash_cooldown_value")) or 35) / 100, 0, 1)
+                local aim_speed_on = flag_on("exploits_aim_speed")
+                local aim_speed_scale = math.clamp((tonumber(flag_value("exploits_aim_speed_value")) or 100) / 100, 0.01, 5)
+                local il = get_item_library()
+                if il and type(il.Items) == "table" then
+                    pcall(function()
+                        for name, info in pairs(il.Items) do
+                            if type(info) == "table" then
+                                apply_to_info(info, type(name) == "string" and name or nil, melee_on, melee_scale, dash_on, dash_scale, aim_speed_on, aim_speed_scale)
+                            end
+                        end
+                    end)
+                end
+                local loaded = controller()
+                local lp = players.LocalPlayer
+                local fighter = loaded and (loaded.LocalFighter or (type(loaded._player_to_fighter) == "table" and loaded._player_to_fighter[lp]))
+                local items = fighter and fighter.Items
+                if type(items) == "table" then
+                    for _, item in pairs(items) do
+                        if type(item) == "table" and type(item.Info) == "table" then
+                            apply_to_info(item.Info, item.Name, melee_on, melee_scale, dash_on, dash_scale, aim_speed_on, aim_speed_scale)
+                        end
+                    end
+                end
+            end
+            for _, flag in ipairs({ "exploits_melee_cooldown", "exploits_dash_cooldown", "exploits_aim_speed" }) do
+                local container = env.Toggles or (type(gEnv) == "table" and gEnv.Toggles)
+                local obj = container and container[flag]
+                if obj and type(obj.OnChanged) == "function" then
+                    obj:OnChanged(function()
+                        pcall(sync_all)
+                    end)
+                end
+            end
+            for _, flag in ipairs({ "exploits_melee_cooldown_value", "exploits_dash_cooldown_value", "exploits_aim_speed_value" }) do
+                local container = env.Options or (type(gEnv) == "table" and gEnv.Options)
+                local obj = container and container[flag]
+                if obj and type(obj.OnChanged) == "function" then
+                    obj:OnChanged(function()
+                        pcall(sync_all)
+                    end)
+                end
+            end
+            pcall(sync_all)
+            task.spawn(function()
+                while isAlive() do
+                    task.wait(0.05)
+                    if not isAlive() then break end
+                    pcall(sync_all)
+                end
+                if runtimeTeardownStarted or runtimeEnvironment.__UEDEOBF_GENERATION == nil then
+                    pcall(restore_all_bases)
                 end
             end)
         end
@@ -29778,9 +29877,12 @@ if chunk then pcall(chunk) end
                 end
                 local useItemRemote = _cloneref(repFolder:WaitForChild("UseItem", 15))
                 local updateCamRemote = _cloneref(repFolder:WaitForChild("UpdateCameraRotation", 15))
-                local jointsMod = nil
+                local jointsMod, clientItemMod = nil, nil
                 pcall(function()
                     jointsMod = require(ps.Modules.ClientReplicatedClasses.ClientFighter.ClientFighterCharacter.Joints)
+                end)
+                pcall(function()
+                    clientItemMod = require(ps.Modules.ClientReplicatedClasses.ClientFighter.ClientItem)
                 end)
 
                 local function encodeCFrame(cf)
@@ -29807,19 +29909,68 @@ if chunk then pcall(chunk) end
                     return utf8.char(nx) .. utf8.char(ny)
                 end
 
+                local enumRevCache = {}
+                local function indexEnumTable(tbl)
+                    if type(tbl) ~= "table" then return end
+                    for k, v in pairs(tbl) do
+                        if type(k) == "string" and v ~= nil and enumRevCache[v] == nil then
+                            enumRevCache[v] = k
+                        elseif type(v) == "string" and k ~= nil and enumRevCache[k] == nil then
+                            enumRevCache[k] = v
+                        end
+                    end
+                end
+                indexEnumTable(rawget(enumLib, "_to_enum"))
+                indexEnumTable(rawget(enumLib, "_from_enum"))
+                indexEnumTable(rawget(enumLib, "Enums"))
+                if type(enumLib.ToEnum) == "function" and type(debug) == "table" and type(debug.getupvalues) == "function" then
+                    pcall(function()
+                        for _, up in pairs(debug.getupvalues(enumLib.ToEnum)) do
+                            indexEnumTable(up)
+                        end
+                    end)
+                end
+
                 local function toEnum(name)
                     if type(enumLib.ToEnum) == "function" then
                         local ok, res = pcall(enumLib.ToEnum, enumLib, name)
-                        if ok and res ~= nil then return res end
+                        if ok and res ~= nil then
+                            enumRevCache[res] = name
+                            return res
+                        end
                     end
                     local tbl = rawget(enumLib, "_to_enum")
-                    return type(tbl) == "table" and tbl[name] or nil
+                    local val = type(tbl) == "table" and tbl[name] or nil
+                    if val ~= nil then
+                        enumRevCache[val] = name
+                    end
+                    return val
                 end
 
+                local startShootingEnum = toEnum("StartShooting")
+                local startAimingEnum = toEnum("StartAiming")
+
                 local function fromEnum(val)
+                    if val == nil then return nil end
+                    if startShootingEnum == nil then startShootingEnum = toEnum("StartShooting") end
+                    if startAimingEnum == nil then startAimingEnum = toEnum("StartAiming") end
+                    if startShootingEnum ~= nil and val == startShootingEnum then
+                        return "StartShooting"
+                    end
+                    if startAimingEnum ~= nil and val == startAimingEnum then
+                        return "StartAiming"
+                    end
+                    if val == "StartShooting" or val == "StartAiming" then
+                        return val
+                    end
+                    local cached = enumRevCache[val]
+                    if cached ~= nil then return cached end
                     if type(enumLib.FromEnum) == "function" then
                         local ok, res = pcall(enumLib.FromEnum, enumLib, val)
-                        if ok and res ~= nil then return res end
+                        if ok and res ~= nil then
+                            enumRevCache[val] = res
+                            return res
+                        end
                     end
                     local tbl = rawget(enumLib, "_from_enum")
                     return type(tbl) == "table" and tbl[val] or nil
@@ -29828,12 +29979,56 @@ if chunk then pcall(chunk) end
                 local myGen = runtimeGeneration
                 local activeBackstabRot = nil
                 local hooksInstalled = false
+                local jointsHooked = false
+                local inputHookRestore = nil
                 local jointsOrig = nil
                 local repLoopFn, repUpIdx, repUpOrig = nil, nil, nil
                 local internalSending = false
+                local lastSentCamEnc, lastSentCamAt = nil, 0
+                local restorePending = false
 
                 local function isAlive()
                     return not runtimeTeardownStarted and runtimeEnvironment.__UEDEOBF_GENERATION == runtimeGeneration
+                end
+
+                local function getMyFighter()
+                    local p2f = rawget(fc, "_player_to_fighter")
+                    if type(p2f) ~= "table" then
+                        local ok, tbl = pcall(function() return fc._player_to_fighter end)
+                        if ok and type(tbl) == "table" then p2f = tbl end
+                    end
+                    if type(p2f) == "table" and p2f[lp] ~= nil then
+                        return p2f[lp]
+                    end
+                    if type(fc.GetFighter) == "function" then
+                        local ok, f = pcall(fc.GetFighter, fc, lp)
+                        if ok and f ~= nil then return f end
+                    end
+                    local okLf, lf = pcall(function() return fc.LocalFighter or fc._local_fighter end)
+                    return okLf and lf or nil
+                end
+
+                local function getItemObjectId(item)
+                    if not item then return nil end
+                    if item.Data and item.Data.ObjectID ~= nil then return item.Data.ObjectID end
+                    if item._data and item._data.ObjectID ~= nil then return item._data.ObjectID end
+                    if item.ObjectId ~= nil then return item.ObjectId end
+                    if type(item.Get) == "function" then
+                        local ok, oid = pcall(item.Get, item, "ObjectID")
+                        if ok and oid ~= nil then return oid end
+                    end
+                    return nil
+                end
+
+                local function isMeleeItem(item)
+                    if not item then return false end
+                    local info = item.Info
+                    if type(info) == "table" then
+                        if info.Type == "Melee" or info.Class == "Melee" then
+                            return true
+                        end
+                    end
+                    return item.__type == "Melee"
                 end
 
                 local function enemyBackstabYaw(fighter, rootPart)
@@ -29864,30 +30059,38 @@ if chunk then pcall(chunk) end
                 end
 
                 local function installViewHooks()
-                    if hooksInstalled then return end
-                    hooksInstalled = true
-                    if type(jointsMod) == "table" and type(rawget(jointsMod, "Update")) == "function" then
+                    if not jointsHooked and type(jointsMod) == "table" and type(rawget(jointsMod, "Update")) == "function" then
+                        jointsHooked = true
                         jointsOrig = rawget(jointsMod, "Update")
                         rawset(jointsMod, "Update", function(selfObj, dt, jointState)
-                            if isAlive() and activeBackstabRot ~= nil then
-                                local cfc = rawget(selfObj, "ClientFighterCharacter")
-                                local cf = cfc and rawget(cfc, "ClientFighter") or nil
-                                if cf and rawget(cf, "IsLocalPlayer") == true and type(jointState) == "table" then
-                                    rawset(jointState, "CameraRotationRaw", activeBackstabRot)
+                            if isAlive() and activeBackstabRot ~= nil and type(jointState) == "table" then
+                                local okCfc, cfc = pcall(function() return rawget(selfObj, "ClientFighterCharacter") or selfObj.ClientFighterCharacter end)
+                                local cf = nil
+                                if okCfc and cfc ~= nil then
+                                    local okCf, cfVal = pcall(function() return rawget(cfc, "ClientFighter") or cfc.ClientFighter end)
+                                    if okCf then cf = cfVal end
+                                end
+                                if cf ~= nil then
+                                    local okLp, isLp = pcall(function() return rawget(cf, "IsLocalPlayer") == true or cf.IsLocalPlayer == true end)
+                                    if okLp and isLp then
+                                        rawset(jointState, "CameraRotationRaw", activeBackstabRot)
+                                    end
                                 end
                             end
                             return jointsOrig(selfObj, dt, jointState)
                         end)
                     end
+                    if hooksInstalled then return end
                     local watched = type(getgenv) == "function" and rawget(getgenv(), "__fe_aa_watched") or nil
                     local fcMt = getmetatable(fc)
-                    local fcIdx = type(fcMt) == "table" and rawget(fcMt, "__index") or nil
-                    local loopFn = type(fcIdx) == "table" and rawget(fcIdx, "_CameraReplicationLoop") or nil
-                    if type(loopFn) == "function" then
+                    local fcIdx = type(fcMt) == "table" and rawget(fcMt, "__index") or fc
+                    local loopFn = (type(fcIdx) == "table" and rawget(fcIdx, "_CameraReplicationLoop")) or fc._CameraReplicationLoop
+                    if type(loopFn) == "function" and type(debug) == "table" and type(debug.getupvalues) == "function" then
                         for k, v in pairs(debug.getupvalues(loopFn)) do
                             if type(v) == "table" then
                                 if type(watched) == "table" and watched[v] ~= nil then
-                                    break
+                                    hooksInstalled = true
+                                    return
                                 end
                                 if type(rawget(v, "EncodeCameraRotation")) == "function" then
                                     repLoopFn, repUpIdx, repUpOrig = loopFn, k, v
@@ -29903,12 +30106,26 @@ if chunk then pcall(chunk) end
                             end
                         end
                         if repLoopFn and repUpIdx and repUpOrig then
+                            hooksInstalled = true
+                            local origEnc = repUpOrig.EncodeCameraRotation
                             debug.setupvalue(repLoopFn, repUpIdx, setmetatable({
                                 EncodeCameraRotation = function(selfObj, rotArg)
                                     local rot = typeof(rotArg) == "Vector2" and rotArg or selfObj
                                     if isAlive() and activeBackstabRot ~= nil then
                                         pcall(rawset, fc, "_replication_stopped", false)
+                                        if type(origEnc) == "function" then
+                                            local okEnc, res = pcall(origEnc, repUpOrig, activeBackstabRot)
+                                            if okEnc and type(res) == "string" then
+                                                return res
+                                            end
+                                        end
                                         return encodeCamRot(activeBackstabRot)
+                                    end
+                                    if type(origEnc) == "function" then
+                                        local okEnc, res = pcall(origEnc, repUpOrig, rot)
+                                        if okEnc and type(res) == "string" then
+                                            return res
+                                        end
                                     end
                                     return encodeCamRot(rot)
                                 end
@@ -29918,8 +30135,29 @@ if chunk then pcall(chunk) end
                 end
 
                 local function setBackstabRot(rot)
+                    local prev = activeBackstabRot
                     activeBackstabRot = rot
                     ueMeleeBackstabRot = rot
+                    if type(gEnv) == "table" then
+                        pcall(rawset, gEnv, "__ueMeleeBackstabRot", rot)
+                    end
+                    if rot ~= nil then
+                        restorePending = false
+                    elseif prev ~= nil and not restorePending then
+                        restorePending = true
+                        lastSentCamEnc = nil
+                        _task.delay(0.05 + (lp:GetNetworkPing() or 0), function()
+                            if not isAlive() or activeBackstabRot ~= nil then return end
+                            restorePending = false
+                            local cam = workspace.CurrentCamera
+                            if cam then
+                                local pitch, yaw = cam.CFrame:ToOrientation()
+                                pcall(function()
+                                    updateCamRemote:FireServer(encodeCamRot(Vector2.new(pitch, yaw)), nil)
+                                end)
+                            end
+                        end)
+                    end
                 end
 
                 local function sendBackstabView(rootPart, fighter, flushNow)
@@ -29927,10 +30165,17 @@ if chunk then pcall(chunk) end
                     local yaw = enemyBackstabYaw(fighter, rootPart)
                     local rot = Vector2.new(0, yaw)
                     setBackstabRot(rot)
+                    pcall(rawset, fc, "_replication_stopped", false)
                     if flushNow then
-                        pcall(function()
-                            updateCamRemote:FireServer(encodeCamRot(rot), nil)
-                        end)
+                        local enc = encodeCamRot(rot)
+                        local now = os.clock()
+                        if flushNow == "force" or enc ~= lastSentCamEnc or (now - lastSentCamAt) >= 0.05 then
+                            lastSentCamEnc = enc
+                            lastSentCamAt = now
+                            pcall(function()
+                                updateCamRemote:FireServer(enc, nil)
+                            end)
+                        end
                     end
                     return yaw
                 end
@@ -29941,26 +30186,43 @@ if chunk then pcall(chunk) end
                     local bestDist = maxRange
                     local bestRoot, bestFighter = nil, nil
                     local p2f = rawget(fc, "_player_to_fighter")
-                    if type(p2f) == "table" then
-                        for p, f in pairs(p2f) do
-                            if p ~= lp and (myEnv == nil or p:GetAttribute("EnvironmentID") == myEnv) then
-                                local pTeam = p:GetAttribute("TeamID")
-                                local isEnemy = (myTeam ~= nil and pTeam ~= nil) and (myTeam ~= pTeam) or not (lp.Team ~= nil and p.Team ~= nil and lp.Team == p.Team)
-                                if isEnemy then
-                                    local ch = p.Character
-                                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-                                    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-                                    if hrp and hum and hum.Health > 0 then
-                                        local d = (hrp.Position - originPos).Magnitude
-                                        if d < bestDist then
-                                            bestDist = d
-                                            bestRoot = hrp
-                                            bestFighter = f
-                                        end
-                                    end
+                    if type(p2f) ~= "table" then
+                        local ok, tbl = pcall(function() return fc._player_to_fighter end)
+                        if ok and type(tbl) == "table" then p2f = tbl end
+                    end
+                    local seenPlayers = {}
+                    local function checkCandidate(p, f)
+                        if p == lp or seenPlayers[p] then return end
+                        seenPlayers[p] = true
+                        if myEnv ~= nil and p:GetAttribute("EnvironmentID") ~= myEnv then return end
+                        local pTeam = p:GetAttribute("TeamID")
+                        local isEnemy
+                        if myTeam ~= nil and pTeam ~= nil then
+                            isEnemy = (myTeam ~= pTeam)
+                        else
+                            isEnemy = not (lp.Team ~= nil and p.Team ~= nil and lp.Team == p.Team)
+                        end
+                        if isEnemy then
+                            local ch = p.Character
+                            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                            if hrp and hum and hum.Health > 0 then
+                                local d = (hrp.Position - originPos).Magnitude
+                                if d < bestDist then
+                                    bestDist = d
+                                    bestRoot = hrp
+                                    bestFighter = f
                                 end
                             end
                         end
+                    end
+                    if type(p2f) == "table" then
+                        for p, f in pairs(p2f) do
+                            checkCandidate(p, f)
+                        end
+                    end
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        checkCandidate(p, type(p2f) == "table" and p2f[p] or nil)
                     end
                     if bestRoot == nil and allowRange ~= false then
                         local rf = workspace:FindFirstChild("ShootingRangeEntities")
@@ -29982,21 +30244,26 @@ if chunk then pcall(chunk) end
                 end
 
                 local function findMeleeItem(myFighter, objId, nameFilter)
-                    if not (myFighter and type(myFighter.Items) == "table") then return nil end
-                    for _, item in pairs(myFighter.Items) do
-                        if item and item.Info and item.Info.Type == "Melee" then
-                            if objId ~= nil then
-                                if item.Data and item.Data.ObjectID == objId then
-                                    return item
-                                end
-                            elseif nameFilter ~= nil then
-                                if item.Name == nameFilter then
-                                    return item
-                                end
-                            else
+                    if not myFighter then return nil end
+                    local function matches(item)
+                        if not isMeleeItem(item) then return false end
+                        if objId ~= nil then
+                            return getItemObjectId(item) == objId
+                        elseif nameFilter ~= nil then
+                            return item.Name == nameFilter
+                        end
+                        return true
+                    end
+                    local items = myFighter.Items
+                    if type(items) == "table" then
+                        for _, item in pairs(items) do
+                            if matches(item) then
                                 return item
                             end
                         end
+                    end
+                    if matches(myFighter.EquippedItem) then
+                        return myFighter.EquippedItem
                     end
                     return nil
                 end
@@ -30010,6 +30277,8 @@ if chunk then pcall(chunk) end
                     local actEnum = toEnum(actName)
                     local animEnum = toEnum(animName) or toEnum(isHeavy and "HeavyAttack1" or "Attack1")
                     if actEnum == nil then return end
+                    local oid = getItemObjectId(item)
+                    if oid == nil then return end
                     local args = {
                         ["\1"] = {
                             ["\0"] = encCf,
@@ -30021,16 +30290,13 @@ if chunk then pcall(chunk) end
                     }
                     internalSending = true
                     pcall(function()
-                        useItemRemote:FireServer(item.Data.ObjectID, actEnum, args, nil)
+                        useItemRemote:FireServer(oid, actEnum, args, nil)
                     end)
                     internalSending = false
                 end
 
-                ueMeleeUseItemHook = function(remote, a1, a2, a3, a4)
+                local function processManualMelee(a1, a2, a3)
                     if not isAlive() or internalSending then
-                        return false
-                    end
-                    if remote ~= useItemRemote and not (typeof(remote) == "Instance" and remote.Name == "UseItem") then
                         return false
                     end
                     local extendOn = Toggles.melee_extend_range and Toggles.melee_extend_range.Value == true
@@ -30042,8 +30308,7 @@ if chunk then pcall(chunk) end
                     if actName ~= "StartShooting" and actName ~= "StartAiming" then
                         return false
                     end
-                    local p2f = rawget(fc, "_player_to_fighter")
-                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    local myFighter = getMyFighter()
                     local item = findMeleeItem(myFighter, a1, nil)
                     if not item or type(a3) ~= "table" or type(a3["\1"]) ~= "table" then
                         return false
@@ -30051,9 +30316,10 @@ if chunk then pcall(chunk) end
                     local payload = a3["\1"]
                     local startCf = decodeCFrame(payload["\0"])
                     local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-                    local searchOrigin = (typeof(startCf) == "CFrame") and startCf.Position or (myRoot and myRoot.Position)
+                    local cam = workspace.CurrentCamera
+                    local searchOrigin = (typeof(startCf) == "CFrame") and startCf.Position or (myRoot and myRoot.Position) or (cam and cam.CFrame.Position)
                     if not searchOrigin then return false end
-                    local range = extendOn and (Options.melee_extend_range_dist and Options.melee_extend_range_dist.Value or 20) or 12
+                    local range = extendOn and (Options.melee_extend_range_dist and Options.melee_extend_range_dist.Value or 20) or 15
                     local targetRoot, targetFighter = findClosestEnemy(searchOrigin, range, true)
                     if not targetRoot and myRoot then
                         targetRoot, targetFighter = findClosestEnemy(myRoot.Position, range, true)
@@ -30063,7 +30329,7 @@ if chunk then pcall(chunk) end
                     end
                     local yaw = enemyBackstabYaw(targetFighter, targetRoot)
                     if alwaysBackstab then
-                        sendBackstabView(targetRoot, targetFighter, true)
+                        sendBackstabView(targetRoot, targetFighter, "force")
                     end
                     if extendOn then
                         local targetCf = CFrame.new(targetRoot.Position) * CFrame.fromOrientation(-1.5707963267948966, yaw, 0)
@@ -30074,12 +30340,71 @@ if chunk then pcall(chunk) end
                         payload["\2"] = head
                         payload["\3"] = encodeCFrame(CFrame.new(0, 0.1, 0))
                     end
-                    return true, a1, a2, a3, a4
+                    return true
                 end
+
+                ueMeleeUseItemHook = function(remote, a1, a2, a3, a4)
+                    if not isAlive() or internalSending then
+                        return false
+                    end
+                    if remote ~= useItemRemote and not (typeof(remote) == "Instance" and remote.Name == "UseItem") then
+                        return false
+                    end
+                    if processManualMelee(a1, a2, a3) then
+                        return true, a1, a2, a3, a4
+                    end
+                    return false
+                end
+
+                local function installInputHook()
+                    if inputHookRestore ~= nil then return end
+                    if type(clientItemMod) ~= "table" then return end
+                    local inputFn = rawget(clientItemMod, "Input") or clientItemMod.Input
+                    if type(inputFn) ~= "function" or type(debug) ~= "table" or type(debug.getupvalues) ~= "function" then
+                        return
+                    end
+                    local realRemotes = ReplicatedStorage:FindFirstChild("Remotes")
+                    local realReplication = realRemotes and realRemotes:FindFirstChild("Replication")
+                    local realFighter = realReplication and realReplication:FindFirstChild("Fighter")
+                    local isSameInst = type(compareinstances) == "function" and compareinstances or function(a, b) return a == b end
+                    for _, upTbl in pairs(debug.getupvalues(inputFn)) do
+                        if type(upTbl) == "table" then
+                            for k, v in pairs(upTbl) do
+                                if typeof(v) == "Instance" and (v == ReplicatedStorage or isSameInst(v, ReplicatedStorage) or (v.Name == "ReplicatedStorage" and v.Parent == game)) then
+                                    local useItemProxy = setmetatable({
+                                        FireServer = function(_, a1, a2, a3, ...)
+                                            if isAlive() and not internalSending then
+                                                pcall(processManualMelee, a1, a2, a3)
+                                            end
+                                            local extra = table.pack(...)
+                                            internalSending = true
+                                            local okSend = pcall(function()
+                                                useItemRemote:FireServer(a1, a2, a3, table.unpack(extra, 1, extra.n))
+                                            end)
+                                            internalSending = false
+                                            if not okSend then
+                                                pcall(useItemRemote.FireServer, useItemRemote, a1, a2, a3, table.unpack(extra, 1, extra.n))
+                                            end
+                                        end
+                                    }, { __index = useItemRemote })
+                                    local fighterProxy = setmetatable({ UseItem = useItemProxy }, realFighter and { __index = realFighter } or nil)
+                                    local replicationProxy = setmetatable({ Fighter = fighterProxy }, realReplication and { __index = realReplication } or nil)
+                                    local remotesProxy = setmetatable({ Replication = replicationProxy }, realRemotes and { __index = realRemotes } or nil)
+                                    local rsProxy = setmetatable({ Remotes = remotesProxy }, { __index = v })
+                                    upTbl[k] = rsProxy
+                                    inputHookRestore = { Tbl = upTbl, Key = k, Orig = v }
+                                    return
+                                end
+                            end
+                        end
+                    end
+                end
+
+                pcall(installViewHooks)
+                pcall(installInputHook)
 
                 local nextCounterStab, counterWindowUntil, counterNextResend = 0, 0, 0
                 local nextMeleeAura, auraWindowUntil, auraNextResend, nextQuickAura = 0, 0, 0, 0
-                local lastAlwaysViewAt = 0
 
                 local function stepCounterStab()
                     if not (Toggles.melee_counter_stab and Toggles.melee_counter_stab.Value) then return end
@@ -30091,8 +30416,7 @@ if chunk then pcall(chunk) end
                     elseif now < nextCounterStab then
                         return
                     end
-                    local p2f = rawget(fc, "_player_to_fighter")
-                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    local myFighter = getMyFighter()
                     local knife = findMeleeItem(myFighter, nil, "Knife")
                     if not knife or not knife.IsEquipped then return end
                     local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
@@ -30108,7 +30432,7 @@ if chunk then pcall(chunk) end
                         counterWindowUntil = now + 0.625
                         counterNextResend = now + 1 / 60
                     end
-                    local yaw = sendBackstabView(targetRoot, targetFighter, true)
+                    local yaw = sendBackstabView(targetRoot, targetFighter, "force")
                     fireMeleeAttack(knife, targetRoot, head, true, yaw)
                 end
 
@@ -30121,8 +30445,7 @@ if chunk then pcall(chunk) end
                     local targetRoot, targetFighter = findClosestEnemy(myRoot.Position, dist, true)
                     if not targetRoot then return end
                     local head = (targetRoot.Parent and targetRoot.Parent:FindFirstChild("HitboxHead")) or targetRoot
-                    local p2f = rawget(fc, "_player_to_fighter")
-                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    local myFighter = getMyFighter()
                     if not myFighter then return end
                     local onlyKnife = Toggles.melee_aura_only_knife and Toggles.melee_aura_only_knife.Value
                     local quickMelee = Toggles.melee_aura_quick_melee and Toggles.melee_aura_quick_melee.Value
@@ -30132,7 +30455,7 @@ if chunk then pcall(chunk) end
                         melee = findMeleeItem(myFighter, nil, "Knife")
                     else
                         local eq = myFighter.EquippedItem
-                        if eq and eq.Info and eq.Info.Type == "Melee" then
+                        if isMeleeItem(eq) then
                             melee = eq
                         elseif quickMelee then
                             melee = findMeleeItem(myFighter, nil, nil)
@@ -30144,7 +30467,7 @@ if chunk then pcall(chunk) end
                         if type(myFighter.QuickAttack) == "function" then
                             nextQuickAura = now + 0.65
                             if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
-                                sendBackstabView(targetRoot, targetFighter, true)
+                                sendBackstabView(targetRoot, targetFighter, "force")
                             end
                             pcall(myFighter.QuickAttack, myFighter)
                         end
@@ -30163,7 +30486,7 @@ if chunk then pcall(chunk) end
                             auraWindowUntil = now + 0.625
                             auraNextResend = now + 1 / 60
                         end
-                        local yaw = sendBackstabView(targetRoot, targetFighter, true)
+                        local yaw = sendBackstabView(targetRoot, targetFighter, "force")
                         fireMeleeAttack(melee, targetRoot, head, true, yaw)
                     else
                         if now < nextMeleeAura then return end
@@ -30171,7 +30494,7 @@ if chunk then pcall(chunk) end
                         nextMeleeAura = now + math.max(cd, 0.35)
                         local yaw = 0
                         if doBackstab or (Toggles.melee_always_backstab and Toggles.melee_always_backstab.Value) then
-                            yaw = sendBackstabView(targetRoot, targetFighter, true)
+                            yaw = sendBackstabView(targetRoot, targetFighter, "force")
                         end
                         fireMeleeAttack(melee, targetRoot, head, false, yaw)
                     end
@@ -30182,8 +30505,7 @@ if chunk then pcall(chunk) end
                         setBackstabRot(nil)
                         return
                     end
-                    local p2f = rawget(fc, "_player_to_fighter")
-                    local myFighter = type(p2f) == "table" and p2f[lp] or nil
+                    local myFighter = getMyFighter()
                     if not findMeleeItem(myFighter, nil, "Knife") then
                         setBackstabRot(nil)
                         return
@@ -30193,7 +30515,7 @@ if chunk then pcall(chunk) end
                         setBackstabRot(nil)
                         return
                     end
-                    local searchRange = 20
+                    local searchRange = 30
                     if Toggles.melee_extend_range and Toggles.melee_extend_range.Value and Options.melee_extend_range_dist then
                         searchRange = math.max(searchRange, Options.melee_extend_range_dist.Value)
                     end
@@ -30248,6 +30570,12 @@ if chunk then pcall(chunk) end
                     if not isAlive() then
                         setBackstabRot(nil)
                         ueMeleeUseItemHook = nil
+                        if inputHookRestore ~= nil then
+                            pcall(function()
+                                inputHookRestore.Tbl[inputHookRestore.Key] = inputHookRestore.Orig
+                            end)
+                            inputHookRestore = nil
+                        end
                         if jointsOrig and type(jointsMod) == "table" then
                             pcall(rawset, jointsMod, "Update", jointsOrig)
                             jointsOrig = nil
@@ -30257,6 +30585,9 @@ if chunk then pcall(chunk) end
                             repLoopFn = nil
                         end
                         return
+                    end
+                    if inputHookRestore == nil then
+                        pcall(installInputHook)
                     end
                     pcall(stepAlwaysBackstab)
                     pcall(stepCounterStab)
@@ -50378,7 +50709,9 @@ if chunk then pcall(chunk) end
                             if not (localSlot391_5) then
                               localSlot391_5 = "FramesPerSecond"
                             end
-                            localSlot391_2(localSlot391_3, localSlot391_4, localSlot391_5)
+                            if localSlot391_4 then
+                              localSlot391_2(localSlot391_3, localSlot391_4, localSlot391_5)
+                            end
                             return
                         end
                     end)(sharedSlot1_127, localSlot1_100, sharedSlot1_141, sharedSlot1_142, sharedSlot1_129.current)
@@ -53155,10 +53488,14 @@ if chunk then pcall(chunk) end
                     sharedSlot1_134.current = {}
                     sharedSlot1_135.current = localSlot1_105
                     do
-                        sharedSlot1_136.current = (function(capturedValue1, capturedCell1, capturedValue2, capturedValue3, capturedCell2, capturedValue4, capturedCell3, capturedValue5, capturedValue6)
+                        sharedSlot1_136.current = (function(capturedValue1, capturedCell1, capturedValue2, capturedValue3, capturedCell2, capturedValue4, capturedCell3, capturedValue5, capturedValue6, capturedFc)
                             return function(localSlot398_1, localSlot398_2, ...)
-                                if typeof(ueMeleeBackstabRot) == "Vector2" then
-                                    return capturedValue2(capturedValue3, ueMeleeBackstabRot, ...)
+                                local ueRot = typeof(ueMeleeBackstabRot) == "Vector2" and ueMeleeBackstabRot or (type(getgenv) == "function" and rawget(getgenv(), "__ueMeleeBackstabRot")) or nil
+                                if typeof(ueRot) == "Vector2" then
+                                    if type(capturedFc) == "table" then
+                                        pcall(rawset, capturedFc, "_replication_stopped", false)
+                                    end
+                                    return capturedValue2(capturedValue3, ueRot, ...)
                                 end
                                 local localSlot398_4, localSlot398_5, localSlot398_6, localSlot398_7, localSlot398_8, localSlot398_9, localSlot398_10
                                 localSlot398_4 = capturedValue1
@@ -53202,7 +53539,7 @@ if chunk then pcall(chunk) end
                                   return localSlot398_4
                                 end
                             end
-                        end)(sharedSlot1_129.current, sharedSlot1_121, sharedSlot1_128.current, sharedSlot1_117.current, sharedSlot1_127, localSlot1_68, sharedSlot1_126, sharedSlot1_56.current, localSlot1_67)
+                        end)(sharedSlot1_129.current, sharedSlot1_121, sharedSlot1_128.current, sharedSlot1_117.current, sharedSlot1_127, localSlot1_68, sharedSlot1_126, sharedSlot1_56.current, localSlot1_67, sharedSlot1_116.current)
                     end
                     sharedSlot1_137.current = sharedSlot1_128.current
                     sharedSlot1_135.current = sharedSlot1_135.current(sharedSlot1_136.current, sharedSlot1_137.current)
