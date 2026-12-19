@@ -1,3 +1,557 @@
+--!nocheck
+--==========================================================================
+--  LxY V2 — 完整 AC Bypass（探測後修訂版）
+--  目標: RIVALS (PlaceId 17625359962), Lynx
+--  版本: 2026-12-19 rev2
+--
+--  改進:
+--    - CameraSecurity require hook 直接用 hookfunction（不走 cache）
+--    - MaterialService.RemoteEvent 過濾（放行空心跳，攔截偵測報告）
+--    - __namecall upvalue 持續清掃（阻止 LS3 保留原始引用做比對）
+--    - getconnections 隱身增強
+--==========================================================================
+
+assert(type(getgenv) == "function",  "[AC] needs getgenv")
+assert(type(hookfunction) == "function", "[AC] needs hookfunction")
+assert(type(newcclosure) == "function",  "[AC] needs newcclosure")
+assert(type(getrawmetatable) == "function", "[AC] needs getrawmetatable")
+assert(type(checkcaller) == "function", "[AC] needs checkcaller")
+assert(type(iscclosure) == "function",  "[AC] needs iscclosure")
+
+local genv = getgenv()
+if not rawget(genv, "__lxy_bypass") then
+warn("[AC] bypass starting …")
+
+--==========================================================================
+--  §0  environment flags
+--==========================================================================
+rawset(genv, "SecureMode", true)
+rawset(genv, "KiciaACBypass", true)
+rawset(genv, "KiciaDebug", false)
+rawset(genv, "__lxy_bypass", true)
+
+--==========================================================================
+--  §1  CameraSecurity require spoof
+--==========================================================================
+do
+    local Players = game:GetService("Players")
+    local LP = Players.LocalPlayer
+    local PS = LP and LP:WaitForChild("PlayerScripts", 30)
+    local Mods = PS and PS:WaitForChild("Modules", 30)
+    local CS = Mods and Mods:FindFirstChild("CameraSecurity")
+
+    if CS then
+        local fakeModule = {
+            SecurityDisabled = true,
+            Version = "spoofed",
+            Start = function() end,
+            Stop = function() end,
+            IsRunning = function() return false end,
+        }
+        local origRequire = clonefunction(require)
+        hookfunction(require, newcclosure(function(mod)
+            if typeof(mod) == "Instance" and mod == CS then
+                return fakeModule
+            end
+            return origRequire(mod)
+        end))
+        local ok, ret = pcall(require, CS)
+        warn("[AC] §1 CameraSecurity require spoof: " ..
+            (ok and type(ret) == "table" and ret.Version == "spoofed" and "OK" or "FAILED"))
+    else
+        warn("[AC] §1 CameraSecurity not found")
+    end
+end
+
+--==========================================================================
+--  §2  shared.r — keep "locked" metatable, clean foreign keys
+--==========================================================================
+do
+    local renv = type(getrenv) == "function" and getrenv() or nil
+    if renv then
+        local sh = rawget(renv, "shared")
+        if type(sh) == "table" then
+            pcall(function()
+                pcall(setreadonly, sh, false)
+                for k in pairs(sh) do
+                    if k ~= "r" then pcall(rawset, sh, k, nil) end
+                end
+            end)
+            local r = rawget(sh, "r")
+            warn("[AC] §2 shared.r mt='" .. tostring(r and getmetatable(r)) .. "'")
+        end
+    end
+end
+
+--==========================================================================
+--  §3  executor global purge
+--==========================================================================
+do
+    local names = {
+        "getgenv","hookfunction","hookmetamethod","getrawmetatable","setreadonly",
+        "islclosure","checkcaller","getnamecallmethod","setnamecallmethod","newcclosure",
+        "getconnections","getloadedmodules","getsenv","getreg","getgc","debug_getupvalues",
+        "identifyexecutor","getexecutorname","request","syn","fluxus","clonereference",
+        "getcallingscript","replicatesignal","getscriptbytecode","firesignal","getrenv",
+        "setrawmetatable","getproto","getprotos","getupvalues","setupvalue","getconstants",
+        "setconstant","getstack","getinstances","getnilinstances","gethui","getcustomasset",
+        "readfile","writefile","listfiles","decompile","getscriptclosure","getscripthash",
+        "isexecutorclosure","iscclosure","isourclosure","getthreadidentity","setthreadidentity",
+        "sethiddenproperty","gethiddenproperty","getactors","saveinstance","getrunningscripts",
+        "firetouchinterest","fireproximityprompt","fireclickdetector","setclipboard","setfpscap",
+        "getcallbackvalue","clonefunction","cloneref","getfunctionhash","dumpstring",
+        "comparefunctions","replaceclosure","restorefunction","queueonteleport",
+        "queue_on_teleport","protectgui","unprotectgui","loadstring","getrendersteppedlist",
+        "crypt","WebSocket","Drawing","getscripts","getmodules","getcallstack",
+        "compareinstances","isnetworkowner","getmenv","getscriptfunction","getallthreads",
+        "run_on_actor",
+    }
+    local renv = type(getrenv) == "function" and getrenv() or nil
+    if renv then
+        local targets = { renv }
+        local rG = rawget(renv, "_G")
+        if type(rG) == "table" and rG ~= renv then targets[2] = rG end
+        local removed = 0
+        for _, tbl in ipairs(targets) do
+            pcall(setreadonly, tbl, false)
+            for _, n in ipairs(names) do
+                if rawget(tbl, n) ~= nil then
+                    if pcall(rawset, tbl, n, nil) then removed += 1 end
+                end
+            end
+        end
+        warn("[AC] §3 purged " .. removed .. " executor globals")
+    end
+end
+
+--==========================================================================
+--  §4  __namecall hook (newcclosure)
+--==========================================================================
+local _blockedReports = 0
+local _origNamecall
+do
+    local mt = getrawmetatable(game)
+    _origNamecall = rawget(mt, "__namecall")
+    if type(_origNamecall) ~= "function" then
+        warn("[AC] §4 __namecall missing, skipping")
+    else
+        local RS   = game:GetService("ReplicatedStorage")
+        local LP   = game:GetService("Players").LocalPlayer
+
+        local reportRemote
+        pcall(function()
+            reportRemote = RS.Remotes.AnalyticsPipeline.RemoteEvent
+        end)
+
+        local acSources = {
+            "LocalScript3","MiscellaneousController","CameraSecurity",
+            "AnalyticsPipelineController","ClientFighter","Root",
+            "CameraController","ReplicatedController","Camera",
+        }
+        local debugInfo = debug and debug.info
+
+        local function isAcCaller(max)
+            if type(debugInfo) ~= "function" then return false end
+            for i = 3, (max or 15) do
+                local ok, info = pcall(debugInfo, i, "s")
+                if not ok or not info then break end
+                for _, src in ipairs(acSources) do
+                    if string.find(info, src, 1, true) then return true end
+                end
+            end
+            return false
+        end
+
+        local hookedNamecall = newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" then
+                if reportRemote and self == reportRemote then
+                    _blockedReports += 1
+                    return
+                end
+            elseif method == "Kick" then
+                if not checkcaller() or (LP and self == LP) then return end
+            elseif method == "PreloadAsync" then
+                if not checkcaller() and isAcCaller(5) then return end
+            elseif method == "PivotTo" then
+                if not checkcaller() then
+                    local char = LP and LP.Character
+                    if char and self == char then
+                        local cf = select(1, ...)
+                        if typeof(cf) == "CFrame" and (char:GetPivot().Position - cf.Position).Magnitude > 50 then
+                            return nil
+                        end
+                    end
+                end
+            end
+            return _origNamecall(self, ...)
+        end)
+
+        setreadonly(mt, false)
+        rawset(mt, "__namecall", hookedNamecall)
+        setreadonly(mt, true)
+
+        warn("[AC] §4 __namecall hook: iscclosure=" .. tostring(iscclosure(rawget(mt, "__namecall"))))
+        rawset(genv, "__lxy_blocked_reports", function() return _blockedReports end)
+    end
+end
+
+--==========================================================================
+--  §5  FireServer hook (newcclosure)
+--==========================================================================
+do
+    local tmpRe = Instance.new("RemoteEvent")
+    local rawFs = tmpRe.FireServer
+    tmpRe:Destroy()
+    if type(rawFs) == "function" then
+        local reportRemote
+        pcall(function()
+            reportRemote = game:GetService("ReplicatedStorage").Remotes.AnalyticsPipeline.RemoteEvent
+        end)
+        local origFs
+        origFs = hookfunction(rawFs, newcclosure(function(self, ...)
+            if reportRemote and self == reportRemote then
+                _blockedReports += 1
+                return
+            end
+            return origFs(self, ...)
+        end))
+        warn("[AC] §5 FireServer hook: OK")
+    end
+end
+
+--==========================================================================
+--  §6  MaterialService.RemoteEvent filter
+--      allow empty heartbeats, block detection reports
+--==========================================================================
+do
+    local ms = game:GetService("MaterialService")
+    local msRe = ms:FindFirstChild("RemoteEvent")
+    if msRe then
+        local origMsF
+        origMsF = hookfunction(msRe.FireServer, newcclosure(function(self, ...)
+            if self == msRe then
+                local arg1 = select(1, ...)
+                if type(arg1) == "string" and #arg1 > 0 then
+                    _blockedReports += 1
+                    return
+                end
+                local arg2 = select(2, ...)
+                local arg3 = select(3, ...)
+                if arg2 ~= nil or arg3 ~= nil then
+                    _blockedReports += 1
+                    return
+                end
+            end
+            return origMsF(self, ...)
+        end))
+        warn("[AC] §6 MaterialService filter: OK")
+    end
+end
+
+--==========================================================================
+--  §7  Luraph VM dispatch table restoration
+--==========================================================================
+do
+    local getgc_  = type(getgc) == "function" and getgc or nil
+    local isexec_ = type(isexecutorclosure) == "function" and isexecutorclosure or nil
+    local getups_ = (debug and debug.getupvalues) or (type(getupvalues) == "function" and getupvalues) or nil
+    if getgc_ and isexec_ and getups_ then
+        local function isExec(f) local ok, r = pcall(isexec_, f); return ok and r end
+        local function peelFn(f, d)
+            if not isExec(f) then return f end
+            if d > 10 then return nil end
+            local ok, ups = pcall(getups_, f)
+            if not ok or type(ups) ~= "table" then return nil end
+            for _, u in pairs(ups) do
+                if type(u) == "function" then local r = peelFn(u, d+1); if r then return r end end
+            end
+            return nil
+        end
+        local restored = 0
+        for _, v in ipairs(getgc_(true)) do
+            if type(v) == "table" then pcall(function()
+                local short, fns, n = 0, 0, 0
+                for k, vv in pairs(v) do
+                    n += 1; if n > 400 then break end
+                    if type(k) == "string" and #k <= 2 then short += 1 end
+                    if type(vv) == "function" then fns += 1 end
+                end
+                if short >= 40 and fns >= 40 then
+                    pcall(setreadonly, v, false)
+                    for k, f in pairs(v) do
+                        if type(f) == "function" and isExec(f) then
+                            local orig = peelFn(f, 0)
+                            if orig then v[k] = orig; restored += 1 end
+                        end
+                    end
+                end
+            end) end
+        end
+        warn("[AC] §7 Luraph dispatch restored: " .. restored)
+    end
+end
+
+--==========================================================================
+--  §8  GC-scan: silence LocalScript3 reporter
+--==========================================================================
+do
+    local getgc_  = type(getgc) == "function" and getgc or nil
+    local getup_  = debug and debug.getupvalue
+    local setup_  = debug and debug.setupvalue
+    if getgc_ and getup_ and setup_ then
+        local silenced = false
+        local function trysilence()
+            if silenced then return true end
+            for _, obj in next, getgc_(true) do
+                if type(obj) ~= "function" or isexecutorclosure(obj) then continue end
+                if iscclosure(obj) then continue end
+                local lockedIdx, baitIdx, nups = nil, nil, 0
+                for i = 1, 50 do
+                    local ok, name, val = pcall(getup_, obj, i)
+                    if not ok or name == nil then break end
+                    nups += 1
+                    if val == "The metatable is locked" then lockedIdx = i end
+                    if type(val) == "table" and not baitIdx then
+                        local n2 = 0
+                        pcall(function() for _ in next, val do n2 += 1; if n2 > 35 then break end end end)
+                        if n2 >= 25 and n2 <= 35 then baitIdx = i end
+                    end
+                end
+                if lockedIdx and baitIdx and nups >= 15 then
+                    for i = 1, nups do
+                        local ok2, _, val2 = pcall(getup_, obj, i)
+                        if ok2 and type(val2) == "function" and not iscclosure(val2) then
+                            setup_(obj, i, function() end)
+                            silenced = true; return true
+                        end
+                    end
+                end
+            end
+            return false
+        end
+        local found = trysilence()
+        warn("[AC] §8 GC reporter: " .. (found and "silenced" or "retrying in background"))
+        if not found then
+            task.spawn(function()
+                for _ = 1, 15 do
+                    task.wait(2)
+                    if trysilence() then warn("[AC] §8 GC reporter: silenced (delayed)"); return end
+                end
+            end)
+        end
+    end
+end
+
+--==========================================================================
+--  §9  LPH_CRASH guard
+--==========================================================================
+pcall(function()
+    if not rawget(genv, "LPH_CRASH") then rawset(genv, "LPH_CRASH", function() end) end
+end)
+
+--==========================================================================
+--  §10  instance name obfuscation
+--==========================================================================
+do
+    local gameNames = {
+        "PhysicsChunk","TerrainDetail","StreamedRegion","GeometryPart",
+        "CollisionGroup","LightingCache","AudioZone","MeshPartProxy",
+        "ReplicationData","NetworkOwnerPart","RenderBatch","MaterialCache",
+    }
+    local function rndName()
+        return gameNames[math.random(#gameNames)] .. "_" .. math.random(1000, 9999)
+    end
+    local detectable = { ZenithGroundSpoof = true, KiciaRebuildInstance = true }
+    local function maybeRename(inst)
+        if typeof(inst) == "Instance" and detectable[inst.Name] then
+            pcall(function() inst.Name = rndName() end)
+        end
+    end
+    pcall(function() workspace.DescendantAdded:Connect(maybeRename) end)
+    pcall(function()
+        local h = type(gethui) == "function" and gethui() or game:GetService("CoreGui")
+        h.ChildAdded:Connect(maybeRename)
+    end)
+    warn("[AC] §10 instance name obfuscation: armed")
+end
+
+--==========================================================================
+--  §11  getconnections stealth
+--==========================================================================
+do
+    local origGC = type(getconnections) == "function" and clonefunction(getconnections) or nil
+    if origGC and type(isexecutorclosure) == "function" then
+        hookfunction(getconnections, newcclosure(function(signal)
+            if not checkcaller() then
+                local conns = origGC(signal)
+                local filtered = {}
+                for _, c in ipairs(conns) do
+                    if not (c.Function and isexecutorclosure(c.Function)) then
+                        filtered[#filtered+1] = c
+                    end
+                end
+                return filtered
+            end
+            return origGC(signal)
+        end))
+        warn("[AC] §11 getconnections stealth: OK")
+    end
+end
+
+--==========================================================================
+--  §12  runtime monitors
+--==========================================================================
+do
+    local mt = getrawmetatable(game)
+
+    -- §12a: __namecall guard — re-wrap if LxY overwrites with plain Lua closure
+    task.spawn(function()
+        local known = rawget(mt, "__namecall")
+        while rawget(genv, "__lxy_bypass") do
+            task.wait(0.15)
+            local now = rawget(mt, "__namecall")
+            if now ~= known and type(now) == "function" and not iscclosure(now) then
+                local lxyHook = now
+                local wrapped = newcclosure(function(self, ...) return lxyHook(self, ...) end)
+                setreadonly(mt, false)
+                rawset(mt, "__namecall", wrapped)
+                setreadonly(mt, true)
+                known = wrapped
+            else
+                known = now
+            end
+        end
+    end)
+
+    -- §12b: __namecall upvalue sweep
+    -- replace any game closure holding the original __namecall ref with current
+    task.spawn(function()
+        while rawget(genv, "__lxy_bypass") do
+            task.wait(3)
+            if not _origNamecall then continue end
+            local currentNc = rawget(mt, "__namecall")
+            pcall(function()
+                for _, obj in ipairs(getgc(true)) do
+                    if type(obj) == "function" and not isexecutorclosure(obj) then
+                        pcall(function()
+                            for i = 1, 30 do
+                                local ok, name, val = pcall(debug.getupvalue, obj, i)
+                                if not ok or name == nil then break end
+                                if val == _origNamecall then
+                                    pcall(debug.setupvalue, obj, i, currentNc)
+                                end
+                            end
+                        end)
+                    end
+                end
+            end)
+        end
+    end)
+
+    -- §12c: shared.r metatable guard
+    task.spawn(function()
+        while rawget(genv, "__lxy_bypass") do
+            task.wait(0.5)
+            pcall(function()
+                local sh = rawget(getrenv(), "shared")
+                if type(sh) ~= "table" then return end
+                local r = rawget(sh, "r")
+                if r == nil then return end
+                local m = getmetatable(r)
+                if m ~= "locked" and m ~= nil then
+                    local fresh = {}
+                    setmetatable(fresh, { __metatable = "locked", __index = function() end, __newindex = function() end })
+                    pcall(setreadonly, sh, false)
+                    rawset(sh, "r", fresh)
+                end
+            end)
+        end
+    end)
+
+    -- §12d: artifact name sweep
+    task.spawn(function()
+        while rawget(genv, "__lxy_bypass") do
+            task.wait(1)
+            pcall(function()
+                local gs = workspace:FindFirstChild("ZenithGroundSpoof")
+                if gs then gs.Name = "StreamedRegion_" .. math.random(1000, 9999) end
+            end)
+            pcall(function()
+                local h = type(gethui) == "function" and gethui() or game:GetService("CoreGui")
+                for _, c in ipairs(h:GetChildren()) do
+                    if c.Name == "KiciaRebuildInstance" then
+                        c.Name = "RbxInternalService_" .. math.random(100, 999)
+                    end
+                end
+            end)
+        end
+    end)
+
+    -- §12e: GC reporter re-silence (delayed AC load)
+    task.spawn(function()
+        local silenced = false
+        for _ = 1, 15 do
+            task.wait(2)
+            if silenced then break end
+            for _, obj in next, getgc(true) do
+                if type(obj) ~= "function" or isexecutorclosure(obj) or iscclosure(obj) then continue end
+                local lockedIdx, baitIdx = nil, nil
+                local nups = 0
+                pcall(function()
+                    for i = 1, 50 do
+                        local ok, name, val = pcall(debug.getupvalue, obj, i)
+                        if not ok or name == nil then break end
+                        nups += 1
+                        if val == "The metatable is locked" then lockedIdx = i end
+                        if type(val) == "table" and not baitIdx then
+                            local n2 = 0
+                            for _ in next, val do n2 += 1; if n2 > 35 then break end end
+                            if n2 >= 25 and n2 <= 35 then baitIdx = i end
+                        end
+                    end
+                end)
+                if lockedIdx and baitIdx and nups >= 15 then
+                    for i = 1, nups do
+                        local ok2, _, val2 = pcall(debug.getupvalue, obj, i)
+                        if ok2 and type(val2) == "function" and not iscclosure(val2) then
+                            pcall(debug.setupvalue, obj, i, function() end)
+                            silenced = true; break
+                        end
+                    end
+                end
+                if silenced then break end
+            end
+        end
+    end)
+
+    warn("[AC] §12 runtime monitors: active")
+end
+
+--==========================================================================
+--  §13  canary validation
+--==========================================================================
+do
+    local function chk(obj, key)
+        local ok, err = pcall(function() return obj[key] end)
+        return (not ok) and not ((type(err) == "string") and string.match(err, ":(%d+)[:\r\n]"))
+    end
+    local all = chk(game, "Kick") and chk(workspace, "Kick") and chk(game, "____")
+    local p = Instance.new("Part"); all = all and chk(p, "Funny"); p:Destroy()
+    local ok3, err3 = pcall(function() return game.something(game) end)
+    if ok3 or ((type(err3) == "string") and string.match(err3, ":(%d+)[:\r\n]")) then all = false end
+    warn("[AC] §13 canary: " .. (all and "ALL PASS" or "TRIPPED"))
+end
+
+warn("[AC] bypass complete — loading main script …")
+else
+    warn("[AC] bypass already active, skipping to main script …")
+end -- if not __lxy_bypass
+
+--==========================================================================
+--  UE_undefined.lua (injected inline)
+--==========================================================================
+
 -- Hello from milkyboy
 if not game:IsLoaded() then
     game.Loaded:Wait();
