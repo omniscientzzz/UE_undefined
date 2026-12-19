@@ -237,17 +237,23 @@ do
             end
 
             local silencedCount = 0
-            local function checkReporterFn(obj)
+            local function checkReporterFn(obj, strictFast)
                 if isexec_ and isExec(obj) then return false end
                 if _iscclosure(obj) then return false end
 
                 if type(getup_) == "function" then
-                    local ok15, a15, b15 = pcall(getup_, obj, 15)
-                    local v15 = ok15 and (twoRetUp and b15 or a15) or nil
-                    if v15 == nil then
+                    if strictFast then
                         local ok18, a18, b18 = pcall(getup_, obj, 18)
                         local v18 = ok18 and (twoRetUp and b18 or a18) or nil
-                        if v18 == nil then return false end
+                        if v18 ~= "The metatable is locked" then return false end
+                    else
+                        local ok15, a15, b15 = pcall(getup_, obj, 15)
+                        local v15 = ok15 and (twoRetUp and b15 or a15) or nil
+                        if v15 == nil then
+                            local ok18, a18, b18 = pcall(getup_, obj, 18)
+                            local v18 = ok18 and (twoRetUp and b18 or a18) or nil
+                            if v18 == nil then return false end
+                        end
                     end
                 end
 
@@ -303,7 +309,7 @@ do
                 return false
             end
 
-            local function runPass(passNum)
+            local function runPass(passNum, strictFast)
                 if not rawget(genv, "__lxy_bypass") then return end
                 if rawget(genv, "__lxy_reporter_silenced") then return end
                 local okBg, bgObjs = pcall(getgc_, false)
@@ -313,9 +319,9 @@ do
                         if not rawget(genv, "__lxy_bypass") then return end
                         local obj = bgObjs[idx]
                         if type(obj) == "function" then
-                            pcall(checkReporterFn, obj)
+                            pcall(checkReporterFn, obj, strictFast)
                         end
-                        if (idx % 2000 == 0) and (os.clock() - sliceT > 0.002) then
+                        if (idx % 500 == 0) and (os.clock() - sliceT > 0.0015) then
                             task.wait()
                             sliceT = os.clock()
                         end
@@ -327,11 +333,11 @@ do
                 end
             end
 
-            runPass(1)
+            runPass(1, true)
             if silencedCount == 0 then
                 _silenceGcPass2 = function()
                     task.delay(3, function()
-                        runPass(2)
+                        runPass(2, false)
                     end)
                 end
             end
