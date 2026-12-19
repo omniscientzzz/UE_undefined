@@ -175,6 +175,168 @@ do
             end
         end)
 
+        -- §8a GC reporter silencing (pass 1 BEFORE __namecall hook so LocalScript3 never trips 15s hang)
+        local _silenceGcPass2
+        pcall(function()
+            local getgc_   = type(getgc) == "function" and getgc or nil
+            local isexec_  = type(isexecutorclosure) == "function" and isexecutorclosure or nil
+            local getup_   = debug and debug.getupvalue
+            local getups_  = debug and debug.getupvalues
+            local setup_   = debug and debug.setupvalue
+            local getcon_  = debug and debug.getconstants
+
+            if not getgc_ or (not getup_ and not getups_) or not setup_ then return end
+
+            local function isExec(f)
+                if not isexec_ then return false end
+                local ok, r = pcall(isexec_, f)
+                return ok and r
+            end
+
+            local twoRetUp = false
+            if type(getup_) == "function" then
+                local _probe = 12345
+                local okP, aP, bP = pcall(getup_, function() return _probe end, 1)
+                if okP and bP == _probe then twoRetUp = true end
+            end
+
+            local function readUps(obj)
+                if type(getups_) == "function" then
+                    local ok, t = pcall(getups_, obj)
+                    if ok and type(t) == "table" then return t end
+                end
+                if type(getup_) == "function" then
+                    local t = {}
+                    for i = 1, 50 do
+                        local ok, a, b = pcall(getup_, obj, i)
+                        if not ok then break end
+                        local v = twoRetUp and b or a
+                        if v == nil and (twoRetUp and a == nil or not twoRetUp) then
+                            local okN, aN, bN = pcall(getup_, obj, i + 1)
+                            local vN = okN and (twoRetUp and bN or aN) or nil
+                            if vN == nil then break end
+                        end
+                        t[i] = v
+                    end
+                    return t
+                end
+                return nil
+            end
+
+            local function countBait(t)
+                local n2 = 0
+                for _ in next, t do
+                    n2 += 1
+                    if n2 > 35 then break end
+                end
+                return n2
+            end
+
+            local function isLuraphWrap(u)
+                return type(u) == "table" and type(rawget(u, 4)) == "table" and rawget(u, 6) ~= nil
+            end
+
+            local silencedCount = 0
+            local function checkReporterFn(obj)
+                if isexec_ and isExec(obj) then return false end
+                if _iscclosure(obj) then return false end
+
+                if type(getup_) == "function" then
+                    local ok15, a15, b15 = pcall(getup_, obj, 15)
+                    local v15 = ok15 and (twoRetUp and b15 or a15) or nil
+                    if v15 == nil then
+                        local ok18, a18, b18 = pcall(getup_, obj, 18)
+                        local v18 = ok18 and (twoRetUp and b18 or a18) or nil
+                        if v18 == nil then return false end
+                    end
+                end
+
+                local hasEncLock = false
+                if type(getcon_) == "function" then
+                    local okC, consts = pcall(getcon_, obj)
+                    if okC and type(consts) == "table" then
+                        local hasEnc, hasLock = false, false
+                        for _, cv in next, consts do
+                            if cv == "EncodingService" then hasEnc = true
+                            elseif cv == "locked" then hasLock = true end
+                        end
+                        hasEncLock = hasEnc and hasLock
+                    end
+                end
+
+                local ups = readUps(obj)
+                if type(ups) ~= "table" then return false end
+
+                local lockedIdx, baitIdx, nups = nil, nil, 0
+                for i = 1, 50 do
+                    local val = ups[i]
+                    if val ~= nil then
+                        nups = i
+                        if val == "The metatable is locked" then lockedIdx = i end
+                        if type(val) == "table" and not baitIdx then
+                            local okB, n2 = pcall(countBait, val)
+                            if okB and n2 >= 25 and n2 <= 35 then baitIdx = i end
+                        end
+                    end
+                end
+
+                if (hasEncLock or (lockedIdx and baitIdx)) and nups >= 15 then
+                    local repIdx = (baitIdx and baitIdx >= 3 and isLuraphWrap(ups[baitIdx - 2])) and (baitIdx - 2) or (isLuraphWrap(ups[6]) and 6 or nil)
+                    if repIdx then
+                        local w = ups[repIdx]
+                        local key = rawget(w, 6)
+                        local okS = pcall(setup_, obj, repIdx, { [4] = { [key] = function() end }, [6] = key })
+                        if okS then
+                            silencedCount += 1
+                            return true
+                        end
+                    end
+                    for i = 1, nups do
+                        local val2 = ups[i]
+                        if type(val2) == "function" and not _iscclosure(val2) then
+                            pcall(setup_, obj, i, function() end)
+                            silencedCount += 1
+                            return true
+                        end
+                    end
+                end
+                return false
+            end
+
+            local function runPass(passNum)
+                if not rawget(genv, "__lxy_bypass") then return end
+                if rawget(genv, "__lxy_reporter_silenced") then return end
+                local okBg, bgObjs = pcall(getgc_, false)
+                if okBg and type(bgObjs) == "table" then
+                    local sliceT = os.clock()
+                    for idx = 1, #bgObjs do
+                        if not rawget(genv, "__lxy_bypass") then return end
+                        local obj = bgObjs[idx]
+                        if type(obj) == "function" then
+                            pcall(checkReporterFn, obj)
+                        end
+                        if (idx % 2000 == 0) and (os.clock() - sliceT > 0.002) then
+                            task.wait()
+                            sliceT = os.clock()
+                        end
+                    end
+                end
+                if silencedCount > 0 then
+                    rawset(genv, "__lxy_reporter_silenced", true)
+                    KQ("[AC] §8 GC reporter: silenced " .. silencedCount .. " closure(s) (pass " .. passNum .. ")")
+                end
+            end
+
+            runPass(1)
+            if silencedCount == 0 then
+                _silenceGcPass2 = function()
+                    task.delay(3, function()
+                        runPass(2)
+                    end)
+                end
+            end
+        end)
+
         -- §4 + §5 + §6 __namecall hook (newcclosure via rawset — avoids Lynx hookfunction crash & UE anti-tamper)
         local _blockedReports = 0
         local _origNamecall
@@ -277,165 +439,10 @@ do
             end)
         end
 
-        -- §8 GC reporter silencing (delayed & frame-sliced on getgc(false) — no getgc(true) heap freeze)
-        task.delay(2, function()
-            if not rawget(genv, "__lxy_bypass") then return end
-            local getgc_   = type(getgc) == "function" and getgc or nil
-            local isexec_  = type(isexecutorclosure) == "function" and isexecutorclosure or nil
-            local getup_   = debug and debug.getupvalue
-            local getups_  = debug and debug.getupvalues
-            local setup_   = debug and debug.setupvalue
-            local getcon_  = debug and debug.getconstants
-
-            if not getgc_ or (not getup_ and not getups_) or not setup_ then return end
-
-            local function isExec(f)
-                if not isexec_ then return false end
-                local ok, r = pcall(isexec_, f)
-                return ok and r
-            end
-
-            -- Safe upvalue table reader: supports both 1-return (Lynx) and 2-return (standard Luau) debug.getupvalue
-            local twoRetUp = false
-            if type(getup_) == "function" then
-                local _probe = 12345
-                local okP, aP, bP = pcall(getup_, function() return _probe end, 1)
-                if okP and bP == _probe then twoRetUp = true end
-            end
-
-            local function readUps(obj)
-                if type(getups_) == "function" then
-                    local ok, t = pcall(getups_, obj)
-                    if ok and type(t) == "table" then return t end
-                end
-                if type(getup_) == "function" then
-                    local t = {}
-                    for i = 1, 50 do
-                        local ok, a, b = pcall(getup_, obj, i)
-                        if not ok then break end
-                        local v = twoRetUp and b or a
-                        if v == nil and (twoRetUp and a == nil or not twoRetUp) then
-                            -- check if any more upvalues exist up to +2 slots before breaking
-                            local okN, aN, bN = pcall(getup_, obj, i + 1)
-                            local vN = okN and (twoRetUp and bN or aN) or nil
-                            if vN == nil then break end
-                        end
-                        t[i] = v
-                    end
-                    return t
-                end
-                return nil
-            end
-
-            local function countBait(t)
-                local n2 = 0
-                for _ in next, t do
-                    n2 += 1
-                    if n2 > 35 then break end
-                end
-                return n2
-            end
-
-            local function isLuraphWrap(u)
-                return type(u) == "table" and type(rawget(u, 4)) == "table" and rawget(u, 6) ~= nil
-            end
-
-            local silencedCount = 0
-            local function checkReporterFn(obj)
-                if isexec_ and isExec(obj) then return false end
-                if _iscclosure(obj) then return false end
-
-                -- Zero-allocation fast prefilter: skip closures with < 15 upvalues
-                if type(getup_) == "function" then
-                    local ok15, a15, b15 = pcall(getup_, obj, 15)
-                    local v15 = ok15 and (twoRetUp and b15 or a15) or nil
-                    if v15 == nil then
-                        local ok18, a18, b18 = pcall(getup_, obj, 18)
-                        local v18 = ok18 and (twoRetUp and b18 or a18) or nil
-                        if v18 == nil then return false end
-                    end
-                end
-
-                local hasEncLock = false
-                if type(getcon_) == "function" then
-                    local okC, consts = pcall(getcon_, obj)
-                    if okC and type(consts) == "table" then
-                        local hasEnc, hasLock = false, false
-                        for _, cv in next, consts do
-                            if cv == "EncodingService" then hasEnc = true
-                            elseif cv == "locked" then hasLock = true end
-                        end
-                        hasEncLock = hasEnc and hasLock
-                    end
-                end
-
-                local ups = readUps(obj)
-                if type(ups) ~= "table" then return false end
-
-                local lockedIdx, baitIdx, nups = nil, nil, 0
-                for i = 1, 50 do
-                    local val = ups[i]
-                    if val ~= nil then
-                        nups = i
-                        if val == "The metatable is locked" then lockedIdx = i end
-                        if type(val) == "table" and not baitIdx then
-                            local okB, n2 = pcall(countBait, val)
-                            if okB and n2 >= 25 and n2 <= 35 then baitIdx = i end
-                        end
-                    end
-                end
-
-                if (hasEncLock or (lockedIdx and baitIdx)) and nups >= 15 then
-                    -- LocalScript3 Luraph build: reporter v3981 is a { [4]=tbl, [6]=key } wrapper right at baitIdx - 2 (up[6])
-                    local repIdx = (baitIdx and baitIdx >= 3 and isLuraphWrap(ups[baitIdx - 2])) and (baitIdx - 2) or (isLuraphWrap(ups[6]) and 6 or nil)
-                    if repIdx then
-                        local w = ups[repIdx]
-                        local key = rawget(w, 6)
-                        local okS = pcall(setup_, obj, repIdx, { [4] = { [key] = function() end }, [6] = key })
-                        if okS then
-                            silencedCount += 1
-                            return true
-                        end
-                    end
-                    -- Fallback for builds where reporter upvalue is a direct non-C Lua function
-                    for i = 1, nups do
-                        local val2 = ups[i]
-                        if type(val2) == "function" and not _iscclosure(val2) then
-                            pcall(setup_, obj, i, function() end)
-                            silencedCount += 1
-                            return true
-                        end
-                    end
-                end
-                return false
-            end
-
-            for pass = 1, 2 do
-                if not rawget(genv, "__lxy_bypass") then return end
-                if rawget(genv, "__lxy_reporter_silenced") then return end
-                local okBg, bgObjs = pcall(getgc_, false)
-                if okBg and type(bgObjs) == "table" then
-                    local sliceT = os.clock()
-                    for idx = 1, #bgObjs do
-                        if not rawget(genv, "__lxy_bypass") then return end
-                        local obj = bgObjs[idx]
-                        if type(obj) == "function" then
-                            pcall(checkReporterFn, obj)
-                        end
-                        if (idx % 1000 == 0) and (os.clock() - sliceT > 0.002) then
-                            task.wait()
-                            sliceT = os.clock()
-                        end
-                    end
-                end
-                if silencedCount > 0 then
-                    rawset(genv, "__lxy_reporter_silenced", true)
-                    KQ("[AC] §8 GC reporter: silenced " .. silencedCount .. " closure(s) (pass " .. pass .. ")")
-                    return
-                end
-                if pass < 2 then task.wait(5) end
-            end
-        end)
+        -- §8b GC reporter pass 2 fallback (only runs if pass 1 found 0)
+        if type(_silenceGcPass2) == "function" then
+            _silenceGcPass2()
+        end
 
         -- §9 LPH_CRASH guard
         pcall(function()
