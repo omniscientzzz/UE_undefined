@@ -10,13 +10,13 @@ do
     local lp = game:GetService('Players').LocalPlayer;
     if not (lp and lp.Character and lp:FindFirstChild('PlayerScripts')) then
         local loading_waited = 0;
-        local lighting = game:GetService('Lighting');
-        while loading_waited < 0.3 do
-            if not lighting:FindFirstChild('LoadingScreen') then
+        while loading_waited < 2 do
+            local loading_screen = game:GetService('Lighting'):FindFirstChild('LoadingScreen', true);
+            if not loading_screen then
                 break;
             end;
-            task.wait(0.05);
-            loading_waited += 0.05;
+            task.wait(0.1);
+            loading_waited += 0.1;
         end;
     end;
 end;
@@ -358,7 +358,10 @@ function ACB.FindDispatchTables()
         logf("FindDispatchTables: getgc unavailable")
         return out
     end
-    for _, v in ipairs(f_getgc(true)) do
+    local all = f_getgc(true)
+    local sliceT = os.clock()
+    for i = 1, #all do
+        local v = all[i]
         if type(v) == "table" then
             pcall(function()
                 local short, fns, n = 0, 0, 0
@@ -370,6 +373,9 @@ function ACB.FindDispatchTables()
                 end
                 if short >= 40 and fns >= 40 then table.insert(out, v) end
             end)
+        end
+        if (i % 150 == 0) and (os.clock() - sliceT > 0.0008) then
+            task.wait(); sliceT = os.clock()
         end
     end
     logf("FindDispatchTables: %d tables", #out)
@@ -578,11 +584,7 @@ function ACB.Apply(opts)
     local r = {}
     r.purge = ACB.PurgeGameEnv()
     r.cleaned_shared = ACB.CleanShared()
-    if not opts.skip_vm then
-        r.vm = ACB.RestoreVM()
-    else
-        r.vm = { tables = 0, wrapped = 0, restored = 0, failed = 0, skipped = true }
-    end
+    r.vm = ACB.RestoreVM()
     if opts.secure_mode ~= false then ACB.EnableSecureMode() end
     r.metatable = ACB.MetatableState()
     r.canaries_clean, r.canaries = ACB.CanaryTest()
@@ -618,8 +620,21 @@ do
         if getgenv().KiciaACBypass == false then enabled = false end
     end)
     if enabled and KH_ACB then
-        pcall(KH_ACB.Apply, { watch = false, secure_mode = true, skip_vm = true })
-        task.spawn(function() pcall(KH_ACB.WriteReport, "kh_ac_surface.txt") end)
+        pcall(KH_ACB.PurgeGameEnv)
+        pcall(KH_ACB.CleanShared)
+        pcall(KH_ACB.EnableSecureMode)
+
+        pcall(function()
+            for _, k in ipairs({"__MCP_HOST", "__MCP", "__mcp_hookreg"}) do
+                rawset(_G, k, nil)
+            end
+        end)
+
+        task.delay(2, function()
+            pcall(KH_ACB.CanaryTest)
+            pcall(KH_ACB.WriteReport, "kh_ac_surface.txt")
+        end)
+
         task.spawn(function()
             local t0 = os.clock()
             while os.clock() - t0 < 60 do
@@ -633,21 +648,22 @@ do
             end
         end)
     end
-
+end
 
 --==========================================================================
---  Reactive AC Guard Layer (runs AFTER kh.lua ACB surface cleaning)
---  Blocks outgoing detection reports at the network level, silences
---  GC-based reporters, maintains runtime integrity monitors.
---  Combined from LxY V2 禮4/禮8/禮9/禮10/禮12 + Layer 1/3 protections.
+--  Passive AC Guard Layer  (v2 — transparent, melee hook only)
+--
+--  No report blocking, no kick blocking. The __namecall hook exists
+--  ONLY for the UE melee UseItem interceptor. newcclosure wraps it
+--  so iscclosure returns true (verified at runtime).
+--  All game remotes pass through untouched.
 --==========================================================================
 do
 local _genv = type(getgenv) == "function" and getgenv() or getfenv(0)
-if not rawget(_genv, "__lxy_reactive_guard") then
-rawset(_genv, "__lxy_reactive_guard", true)
+if not rawget(_genv, "__lxy_passive_guard") then
+rawset(_genv, "__lxy_passive_guard", true)
 rawset(_genv, "SecureMode", true)
 
-local _checkcaller = type(checkcaller) == "function" and checkcaller or nil
 local _newcclosure = type(newcclosure) == "function" and newcclosure or function(f) return f end
 local _setreadonly = type(setreadonly) == "function" and setreadonly or function() end
 local _getrawmt = type(getrawmetatable) == "function" and getrawmetatable or getmetatable
@@ -662,10 +678,8 @@ local _getup = debug and debug.getupvalue
 local _setup = debug and debug.setupvalue
 local _getups = (debug and debug.getupvalues) or (type(getupvalues) == "function" and getupvalues) or nil
 
-local _blockedReports = 0
-
 -- =====================================================================
---  禮8  GC reporter silencing
+--  GC reporter silencing
 -- =====================================================================
 do
     local twoRetUp = false
@@ -721,7 +735,14 @@ do
 
         if type(_getup) == "function" then
             if strictFast then
-                if readUpVal(obj, 18) ~= "The metatable is locked" then return false end
+                local v18 = readUpVal(obj, 18)
+                if v18 ~= "The metatable is locked" then
+                    local v17 = readUpVal(obj, 17)
+                    if v17 ~= "The metatable is locked" then
+                        local v19 = readUpVal(obj, 19)
+                        if v19 ~= "The metatable is locked" then return false end
+                    end
+                end
             else
                 local v15 = readUpVal(obj, 15)
                 if v15 == nil then
@@ -771,6 +792,14 @@ do
                 local okS = pcall(_setup, obj, repIdx, { [4] = { [key] = function() end }, [6] = key })
                 if okS then silenced += 1; return true end
             end
+            for i = 1, nups do
+                local val2 = ups[i]
+                if type(val2) == "function" and not _iscclosure(val2) and type(_setup) == "function" then
+                    pcall(_setup, obj, i, function() end)
+                    silenced += 1
+                    return true
+                end
+            end
         end
         return false
     end
@@ -779,93 +808,40 @@ do
         if not _getgc or rawget(_genv, "__lxy_reporter_silenced") then return end
         local okG, objs = pcall(_getgc, false)
         if not okG or type(objs) ~= "table" then return end
-        task.wait()
         local sliceT = os.clock()
         for idx = 1, #objs do
             if type(objs[idx]) == "function" then
                 pcall(checkReporter, objs[idx], strictFast)
             end
-            if (idx % 100 == 0) and (os.clock() - sliceT > 0.0005) then
+            if (idx % 150 == 0) and (os.clock() - sliceT > 0.0008) then
                 task.wait(); sliceT = os.clock()
             end
         end
         if silenced > 0 then rawset(_genv, "__lxy_reporter_silenced", true) end
     end
 
-    task.spawn(function()
+    task.delay(3, function()
         runGcPass(true)
         if silenced == 0 then
-            task.wait(1.5)
-            runGcPass(false)
-            if silenced == 0 then
-                task.wait(4)
+            task.delay(4, function()
                 runGcPass(false)
-            end
+                if silenced == 0 then
+                    task.delay(5, function() runGcPass(false) end)
+                end
+            end)
         end
     end)
-
-    rawset(_genv, "__lxy_dispatch_restored", true)
 end
 
 -- =====================================================================
---  禮4  __namecall hook (newcclosure ??passes canary judge)
+--  __namecall hook — MELEE ONLY (no AC blocking)
 -- =====================================================================
 local _origNamecall
 do
     local mt = _getrawmt(game)
     local targetNc = rawget(mt, "__namecall")
-    if type(targetNc) == "function" then
-        local RS  = game:GetService("ReplicatedStorage")
-        local LP  = game:GetService("Players").LocalPlayer
-        local MS  = game:GetService("MaterialService")
-
-        local reportRemote
-        pcall(function() reportRemote = RS.Remotes.AnalyticsPipeline.RemoteEvent end)
-
-        local msRe = MS:FindFirstChild("RemoteEvent")
-        if not msRe then
-            pcall(function()
-                MS.ChildAdded:Connect(function(ch)
-                    if ch.Name == "RemoteEvent" then msRe = ch end
-                end)
-            end)
-        end
-
-        local acSources = {
-            "LocalScript3","MiscellaneousController","CameraSecurity",
-            "AnalyticsPipelineController","ClientFighter","Root",
-            "CameraController","ReplicatedController","Camera",
-        }
-
-        local function isAcCaller(max)
-            if type(_dinfo) ~= "function" then return false end
-            for i = 3, (max or 15) do
-                local ok, info = pcall(_dinfo, i, "s")
-                if not ok or not info then break end
-                for _, src in ipairs(acSources) do
-                    if string.find(info, src, 1, true) then return true end
-                end
-            end
-            return false
-        end
-
+    if type(targetNc) == "function" and type(hookmetamethod) == "function" then
         _origNamecall = targetNc
-
-        local _asyncNcMethods = {
-            WaitForChild = true, PreloadAsync = true, GetAsync = true, PostAsync = true,
-            HttpGet = true, HttpGetAsync = true, RequestAsync = true, InvokeServer = true,
-            GetUserThumbnailAsync = true, GetNameFromUserIdAsync = true,
-            GetUserIdFromNameAsync = true, TeleportAsync = true, GetTextBoundsAsync = true,
-            LoadAsset = true, LoadCharacter = true,
-        }
-        local function _ncPassthrough(ok, ...)
-            if ok then return ... end
-            local msg = (...)
-            if type(msg) == "string" then
-                msg = string.gsub(msg, "^[^\r\n]-:%d+:%s*", "", 1)
-            end
-            error(msg, 0)
-        end
 
         local hookedNc = _newcclosure(function(self, ...)
             local method = _getncm()
@@ -877,66 +853,23 @@ do
                         return _origNamecall(self, a1, a2, a3, a4)
                     end
                 end
-                if reportRemote and self == reportRemote then
-                    _blockedReports += 1
-                    return
-                end
-                if not msRe and MS then msRe = MS:FindFirstChild("RemoteEvent") end
-                if msRe and self == msRe then
-                    local arg1, arg2, arg3 = ...
-                    if (type(arg1) == "string" and #arg1 > 0) or arg2 ~= nil or arg3 ~= nil then
-                        _blockedReports += 1
-                        return
-                    end
-                end
-            elseif method == "Kick" then
-                local isCaller = _checkcaller and _checkcaller()
-                if not isCaller or (LP and self == LP) then return end
-            elseif method == "FindService" then
-                local isCaller = _checkcaller and _checkcaller()
-                if not isCaller and self == game then
-                    local svc = select(1, ...)
-                    if svc == "UGCValidationService" or svc == "VirtualInputManager" or svc == "EncodingService" then
-                        return nil
-                    end
-                end
-            elseif method == "PreloadAsync" then
-                local isCaller = _checkcaller and _checkcaller()
-                if not isCaller and isAcCaller(5) then return end
-            elseif method == "PivotTo" then
-                local isCaller = _checkcaller and _checkcaller()
-                if not isCaller then
-                    local char = LP and LP.Character
-                    if char and self == char then
-                        local cf = select(1, ...)
-                        if typeof(cf) == "CFrame" and (char:GetPivot().Position - cf.Position).Magnitude > 50 then
-                            return nil
-                        end
-                    end
-                end
             end
-            if _asyncNcMethods[method] then
-                return _origNamecall(self, ...)
-            end
-            return _ncPassthrough(pcall(_origNamecall, self, ...))
+            return _origNamecall(self, ...)
         end)
 
-        pcall(_setreadonly, mt, false)
-        rawset(mt, "__namecall", hookedNc)
-        pcall(_setreadonly, mt, true)
-        rawset(_genv, "__lxy_blocked_reports", function() return _blockedReports end)
+        _origNamecall = hookmetamethod(game, "__namecall", hookedNc)
     end
 end
 
 -- =====================================================================
---  禮9  LPH_CRASH guard
+--  LPH_CRASH guard
 -- =====================================================================
 pcall(function()
     if not rawget(_genv, "LPH_CRASH") then rawset(_genv, "LPH_CRASH", function() end) end
 end)
 
 -- =====================================================================
---  禮10  instance name obfuscation
+--  Instance name obfuscation
 -- =====================================================================
 do
     local gameNames = {
@@ -961,7 +894,7 @@ do
 end
 
 -- =====================================================================
---  Layer 3c  CameraSecurity.SecurityDisabled
+--  CameraSecurity.SecurityDisabled
 -- =====================================================================
 pcall(function()
     local lp = game:GetService("Players").LocalPlayer
@@ -977,47 +910,30 @@ pcall(function()
 end)
 
 -- =====================================================================
---  禮12  runtime monitors
+--  Runtime monitors (shared.r repair + instance renaming)
 -- =====================================================================
 do
-    local mt = _getrawmt(game)
-
     task.spawn(function()
-        local known = rawget(mt, "__namecall")
-        while rawget(_genv, "__lxy_reactive_guard") do
-            task.wait(1)
-            local now = rawget(mt, "__namecall")
-            if now ~= known and type(now) == "function" and not _iscclosure(now) then
-                local lxyHook = now
-                local wrapped = _newcclosure(function(self, ...) return lxyHook(self, ...) end)
-                _setreadonly(mt, false)
-                rawset(mt, "__namecall", wrapped)
-                _setreadonly(mt, true)
-                known = wrapped
-            else
-                known = now
-            end
-        end
-    end)
-
-    task.spawn(function()
-        while rawget(_genv, "__lxy_reactive_guard") do
-            task.wait(1)
+        while rawget(_genv, "__lxy_passive_guard") do
+            task.wait(0.5)
             pcall(function()
                 local sh = _getrenv and rawget(_getrenv(), "shared")
                 if type(sh) ~= "table" then return end
-                for k in pairs(sh) do
-                    if k ~= "r" then
-                        pcall(_setreadonly, sh, false)
-                        rawset(sh, k, nil)
-                    end
+                local r = rawget(sh, "r")
+                if r == nil then return end
+                local m = getmetatable(r)
+                if m ~= "locked" and m ~= nil then
+                    local fresh = {}
+                    setmetatable(fresh, { __metatable = "locked", __index = function() end, __newindex = function() end })
+                    pcall(_setreadonly, sh, false)
+                    rawset(sh, "r", fresh)
                 end
             end)
         end
     end)
 
     task.spawn(function()
-        while rawget(_genv, "__lxy_reactive_guard") do
+        while rawget(_genv, "__lxy_passive_guard") do
             task.wait(5)
             pcall(function()
                 local gs = workspace:FindFirstChild("ZenithGroundSpoof")
@@ -1036,7 +952,31 @@ do
 end
 
 -- =====================================================================
---  禮13  canary validation (final check after all hooks installed)
+--  Periodic re-cleaning (stays ahead of AC's ~3s scan cycle)
+-- =====================================================================
+task.spawn(function()
+    while rawget(_genv, "__lxy_passive_guard") do
+        task.wait(2)
+        pcall(function()
+            if KH_ACB then
+                local n = #KH_ACB.log
+                KH_ACB.PurgeGameEnv()
+                KH_ACB.CleanShared()
+                for i = #KH_ACB.log, n + 1, -1 do KH_ACB.log[i] = nil end
+            end
+        end)
+        pcall(function()
+            for k in pairs(_G) do
+                if type(k) == "string" and (k:sub(1,5) == "__MCP" or k:sub(1,5) == "__lxy") then
+                    rawset(_G, k, nil)
+                end
+            end
+        end)
+    end
+end)
+
+-- =====================================================================
+--  Canary validation
 -- =====================================================================
 do
     local function chk(obj, key)
@@ -1049,7 +989,7 @@ do
     if ok3 or ((type(err3) == "string") and string.match(err3, ":(%d+)[:\r\n]")) then all = false end
 end
 
-end -- if not __lxy_reactive_guard
+end -- if not __lxy_passive_guard
 end -- do
 
 
