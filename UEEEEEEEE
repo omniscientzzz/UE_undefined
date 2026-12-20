@@ -10,13 +10,13 @@ do
     local lp = game:GetService('Players').LocalPlayer;
     if not (lp and lp.Character and lp:FindFirstChild('PlayerScripts')) then
         local loading_waited = 0;
-        while loading_waited < 2 do
-            local loading_screen = game:GetService('Lighting'):FindFirstChild('LoadingScreen', true);
-            if not loading_screen then
+        local lighting = game:GetService('Lighting');
+        while loading_waited < 0.3 do
+            if not lighting:FindFirstChild('LoadingScreen') then
                 break;
             end;
-            task.wait(0.1);
-            loading_waited += 0.1;
+            task.wait(0.05);
+            loading_waited += 0.05;
         end;
     end;
 end;
@@ -578,7 +578,11 @@ function ACB.Apply(opts)
     local r = {}
     r.purge = ACB.PurgeGameEnv()
     r.cleaned_shared = ACB.CleanShared()
-    r.vm = ACB.RestoreVM()
+    if not opts.skip_vm then
+        r.vm = ACB.RestoreVM()
+    else
+        r.vm = { tables = 0, wrapped = 0, restored = 0, failed = 0, skipped = true }
+    end
     if opts.secure_mode ~= false then ACB.EnableSecureMode() end
     r.metatable = ACB.MetatableState()
     r.canaries_clean, r.canaries = ACB.CanaryTest()
@@ -614,8 +618,8 @@ do
         if getgenv().KiciaACBypass == false then enabled = false end
     end)
     if enabled and KH_ACB then
-        pcall(KH_ACB.Apply, { watch = false, secure_mode = true })
-        pcall(KH_ACB.WriteReport, "kh_ac_surface.txt")
+        pcall(KH_ACB.Apply, { watch = false, secure_mode = true, skip_vm = true })
+        task.spawn(function() pcall(KH_ACB.WriteReport, "kh_ac_surface.txt") end)
         task.spawn(function()
             local t0 = os.clock()
             while os.clock() - t0 < 60 do
@@ -717,14 +721,7 @@ do
 
         if type(_getup) == "function" then
             if strictFast then
-                local v18 = readUpVal(obj, 18)
-                if v18 ~= "The metatable is locked" then
-                    local v17 = readUpVal(obj, 17)
-                    if v17 ~= "The metatable is locked" then
-                        local v19 = readUpVal(obj, 19)
-                        if v19 ~= "The metatable is locked" then return false end
-                    end
-                end
+                if readUpVal(obj, 18) ~= "The metatable is locked" then return false end
             else
                 local v15 = readUpVal(obj, 15)
                 if v15 == nil then
@@ -774,14 +771,6 @@ do
                 local okS = pcall(_setup, obj, repIdx, { [4] = { [key] = function() end }, [6] = key })
                 if okS then silenced += 1; return true end
             end
-            for i = 1, nups do
-                local val2 = ups[i]
-                if type(val2) == "function" and not _iscclosure(val2) and type(_setup) == "function" then
-                    pcall(_setup, obj, i, function() end)
-                    silenced += 1
-                    return true
-                end
-            end
         end
         return false
     end
@@ -790,27 +779,30 @@ do
         if not _getgc or rawget(_genv, "__lxy_reporter_silenced") then return end
         local okG, objs = pcall(_getgc, false)
         if not okG or type(objs) ~= "table" then return end
+        task.wait()
         local sliceT = os.clock()
         for idx = 1, #objs do
             if type(objs[idx]) == "function" then
                 pcall(checkReporter, objs[idx], strictFast)
             end
-            if (idx % 500 == 0) and (os.clock() - sliceT > 0.0015) then
+            if (idx % 100 == 0) and (os.clock() - sliceT > 0.0005) then
                 task.wait(); sliceT = os.clock()
             end
         end
         if silenced > 0 then rawset(_genv, "__lxy_reporter_silenced", true) end
     end
 
-    runGcPass(true)
-    if silenced == 0 then
-        task.delay(3, function()
+    task.spawn(function()
+        runGcPass(true)
+        if silenced == 0 then
+            task.wait(1.5)
             runGcPass(false)
             if silenced == 0 then
-                task.delay(5, function() runGcPass(false) end)
+                task.wait(4)
+                runGcPass(false)
             end
-        end)
-    end
+        end
+    end)
 
     rawset(_genv, "__lxy_dispatch_restored", true)
 end
@@ -858,6 +850,22 @@ do
         end
 
         _origNamecall = targetNc
+
+        local _asyncNcMethods = {
+            WaitForChild = true, PreloadAsync = true, GetAsync = true, PostAsync = true,
+            HttpGet = true, HttpGetAsync = true, RequestAsync = true, InvokeServer = true,
+            GetUserThumbnailAsync = true, GetNameFromUserIdAsync = true,
+            GetUserIdFromNameAsync = true, TeleportAsync = true, GetTextBoundsAsync = true,
+            LoadAsset = true, LoadCharacter = true,
+        }
+        local function _ncPassthrough(ok, ...)
+            if ok then return ... end
+            local msg = (...)
+            if type(msg) == "string" then
+                msg = string.gsub(msg, "^[^\r\n]-:%d+:%s*", "", 1)
+            end
+            error(msg, 0)
+        end
 
         local hookedNc = _newcclosure(function(self, ...)
             local method = _getncm()
@@ -907,7 +915,10 @@ do
                     end
                 end
             end
-            return _origNamecall(self, ...)
+            if _asyncNcMethods[method] then
+                return _origNamecall(self, ...)
+            end
+            return _ncPassthrough(pcall(_origNamecall, self, ...))
         end)
 
         pcall(_setreadonly, mt, false)
@@ -991,18 +1002,15 @@ do
 
     task.spawn(function()
         while rawget(_genv, "__lxy_reactive_guard") do
-            task.wait(0.5)
+            task.wait(1)
             pcall(function()
                 local sh = _getrenv and rawget(_getrenv(), "shared")
                 if type(sh) ~= "table" then return end
-                local r = rawget(sh, "r")
-                if r == nil then return end
-                local m = getmetatable(r)
-                if m ~= "locked" and m ~= nil then
-                    local fresh = {}
-                    setmetatable(fresh, { __metatable = "locked", __index = function() end, __newindex = function() end })
-                    pcall(_setreadonly, sh, false)
-                    rawset(sh, "r", fresh)
+                for k in pairs(sh) do
+                    if k ~= "r" then
+                        pcall(_setreadonly, sh, false)
+                        rawset(sh, k, nil)
+                    end
                 end
             end)
         end
