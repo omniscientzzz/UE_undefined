@@ -245,7 +245,15 @@ do
                     if strictFast then
                         local ok18, a18, b18 = pcall(getup_, obj, 18)
                         local v18 = ok18 and (twoRetUp and b18 or a18) or nil
-                        if v18 ~= "The metatable is locked" then return false end
+                        if v18 ~= "The metatable is locked" then
+                            local ok17, a17, b17 = pcall(getup_, obj, 17)
+                            local v17 = ok17 and (twoRetUp and b17 or a17) or nil
+                            if v17 ~= "The metatable is locked" then
+                                local ok19, a19, b19 = pcall(getup_, obj, 19)
+                                local v19 = ok19 and (twoRetUp and b19 or a19) or nil
+                                if v19 ~= "The metatable is locked" then return false end
+                            end
+                        end
                     else
                         local ok15, a15, b15 = pcall(getup_, obj, 15)
                         local v15 = ok15 and (twoRetUp and b15 or a15) or nil
@@ -398,6 +406,7 @@ do
                             _blockedReports += 1
                             return
                         end
+                        if not msRe and ms then msRe = ms:FindFirstChild("RemoteEvent") end
                         if msRe and self == msRe then
                             local arg1, arg2, arg3 = ...
                             if (type(arg1) == "string" and #arg1 > 0) or arg2 ~= nil or arg3 ~= nil then
