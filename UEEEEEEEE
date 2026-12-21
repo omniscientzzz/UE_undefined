@@ -630,11 +630,6 @@ do
             end
         end)
 
-        task.delay(2, function()
-            pcall(KH_ACB.CanaryTest)
-            pcall(KH_ACB.WriteReport, "kh_ac_surface.txt")
-        end)
-
         task.spawn(function()
             local t0 = os.clock()
             while os.clock() - t0 < 60 do
@@ -952,10 +947,14 @@ do
 end
 
 -- =====================================================================
---  Periodic re-cleaning (stays ahead of AC's ~3s scan cycle)
+--  Bounded post-injection cleanup (no permanent scan loop)
+--  A few passes right after load clear any executor/MCP traces the
+--  environment may still re-expose, then this coroutine exits. There is
+--  no standing 2s scan cycle for anything to observe or profile.
 -- =====================================================================
 task.spawn(function()
-    while rawget(_genv, "__lxy_passive_guard") do
+    for _ = 1, 5 do
+        if not rawget(_genv, "__lxy_passive_guard") then break end
         task.wait(2)
         pcall(function()
             if KH_ACB then
