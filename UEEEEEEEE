@@ -991,6 +991,140 @@ end
 end -- if not __lxy_passive_guard
 end -- do
 
+-- =====================================================================
+--  FPS Booster (optional, fully revertible)
+--  Strips expensive GAME visuals to raise FPS: particle emitters, trails,
+--  smoke/fire/sparkles, beams, post-processing effects, global shadows and
+--  terrain water/decoration. Everything it turns off is recorded and
+--  restored on disable. Toggle + hotkey via getgenv().__lxy_fps. Scans only
+--  Workspace + Lighting; the new-instance listener runs only while ON.
+-- =====================================================================
+do
+local _fpsGenv = type(getgenv) == "function" and getgenv() or getfenv(0)
+if not rawget(_fpsGenv, "__lxy_fps") then
+    local FPSB = { enabled = false, hotkey = Enum.KeyCode.I, toggleUI = nil }
+    rawset(_fpsGenv, "__lxy_fps", FPSB)
+
+    local Lighting = game:GetService("Lighting")
+    local Terrain = workspace:FindFirstChildOfClass("Terrain")
+
+    local EFFECT_CLASSES = {
+        ParticleEmitter = true, Trail = true, Smoke = true,
+        Fire = true, Sparkles = true, Beam = true,
+    }
+    local POST_CLASSES = {
+        BloomEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true,
+        BlurEffect = true, ColorCorrectionEffect = true,
+    }
+
+    local disabled = {}  -- [effect]=true, turned off
+    local texSaved = {}  -- [Decal/Texture]=Transparency
+    local rfSaved  = {}  -- [MeshPart]=RenderFidelity
+    local matSaved = {}  -- [BasePart]=Material
+    local saved = {}
+    local addedConn = nil
+    local PERF = Enum.RenderFidelity.Performance
+    local PLASTIC = Enum.Material.Plastic
+
+    -- Per-instance strip. Gameplay-safe: it only cheapens how the world is
+    -- drawn (effects off, flat material, no textures, low mesh detail). It
+    -- never hides or moves anything, so every player/enemy stays visible and
+    -- hittable. Everything changed is recorded for exact restore.
+    local function strip(inst)
+        local ok, cls = pcall(function() return inst.ClassName end)
+        if not ok then return end
+        if EFFECT_CLASSES[cls] or POST_CLASSES[cls] then
+            pcall(function() if inst.Enabled then inst.Enabled = false; disabled[inst] = true end end)
+            return
+        end
+        if cls == "Decal" or cls == "Texture" then
+            pcall(function()
+                if texSaved[inst] == nil and inst.Transparency < 1 then
+                    texSaved[inst] = inst.Transparency; inst.Transparency = 1
+                end
+            end)
+            return
+        end
+        if cls == "MeshPart" then
+            pcall(function()
+                if rfSaved[inst] == nil and inst.RenderFidelity ~= PERF then
+                    rfSaved[inst] = inst.RenderFidelity; inst.RenderFidelity = PERF
+                end
+            end)
+        end
+        local isBase = false
+        pcall(function() isBase = inst:IsA("BasePart") end)
+        if isBase then
+            pcall(function()
+                if matSaved[inst] == nil and inst.Material ~= PLASTIC then
+                    matSaved[inst] = inst.Material; inst.Material = PLASTIC
+                end
+            end)
+        end
+    end
+
+    local function apply()
+        if FPSB.enabled then return end
+        FPSB.enabled = true
+        pcall(function() saved.Technology = Lighting.Technology; Lighting.Technology = Enum.Technology.Compatibility end)
+        pcall(function() saved.GlobalShadows = Lighting.GlobalShadows; Lighting.GlobalShadows = false end)
+        pcall(function()
+            local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+            if atm then saved.AtmInst = atm; saved.AtmDensity = atm.Density; atm.Density = 0 end
+        end)
+        if Terrain then
+            pcall(function() saved.Decoration = Terrain.Decoration; Terrain.Decoration = false end)
+            pcall(function() saved.WaterWaveSize = Terrain.WaterWaveSize; Terrain.WaterWaveSize = 0 end)
+            pcall(function() saved.WaterWaveSpeed = Terrain.WaterWaveSpeed; Terrain.WaterWaveSpeed = 0 end)
+            pcall(function() saved.WaterReflectance = Terrain.WaterReflectance; Terrain.WaterReflectance = 0 end)
+            pcall(function() local cl = Terrain:FindFirstChildOfClass("Clouds"); if cl then saved.CloudsInst = cl; saved.CloudsEnabled = cl.Enabled; cl.Enabled = false end end)
+        end
+        pcall(function() for _, d in ipairs(workspace:GetDescendants()) do strip(d) end end)
+        pcall(function() for _, d in ipairs(Lighting:GetDescendants()) do strip(d) end end)
+        addedConn = workspace.DescendantAdded:Connect(function(d)
+            if FPSB.enabled then strip(d) end
+        end)
+    end
+
+    local function revert()
+        if not FPSB.enabled then return end
+        FPSB.enabled = false
+        if addedConn then pcall(function() addedConn:Disconnect() end); addedConn = nil end
+        pcall(function() if saved.Technology ~= nil then Lighting.Technology = saved.Technology end end)
+        pcall(function() if saved.GlobalShadows ~= nil then Lighting.GlobalShadows = saved.GlobalShadows end end)
+        pcall(function() if saved.AtmInst then saved.AtmInst.Density = saved.AtmDensity end end)
+        if Terrain then
+            pcall(function() if saved.Decoration ~= nil then Terrain.Decoration = saved.Decoration end end)
+            pcall(function() if saved.WaterWaveSize ~= nil then Terrain.WaterWaveSize = saved.WaterWaveSize end end)
+            pcall(function() if saved.WaterWaveSpeed ~= nil then Terrain.WaterWaveSpeed = saved.WaterWaveSpeed end end)
+            pcall(function() if saved.WaterReflectance ~= nil then Terrain.WaterReflectance = saved.WaterReflectance end end)
+            pcall(function() if saved.CloudsInst then saved.CloudsInst.Enabled = saved.CloudsEnabled end end)
+        end
+        for inst in pairs(disabled) do pcall(function() inst.Enabled = true end) end
+        for inst, v in pairs(texSaved) do pcall(function() inst.Transparency = v end) end
+        for inst, v in pairs(rfSaved)  do pcall(function() inst.RenderFidelity = v end) end
+        for inst, v in pairs(matSaved) do pcall(function() inst.Material = v end) end
+        disabled, texSaved, rfSaved, matSaved = {}, {}, {}, {}
+        saved = {}
+    end
+
+    FPSB.enable = apply
+    FPSB.disable = revert
+    FPSB.toggle = function()
+        if FPSB.enabled then revert() else apply() end
+        if FPSB.toggleUI then pcall(function() FPSB.toggleUI:Set(FPSB.enabled) end) end
+    end
+    rawset(_fpsGenv, "__lxy_fps_toggle", FPSB.toggle)
+
+    pcall(function()
+        game:GetService("UserInputService").InputBegan:Connect(function(input, gp)
+            if gp then return end
+            if FPSB.hotkey and input.KeyCode == FPSB.hotkey then FPSB.toggle() end
+        end)
+    end)
+end
+end
+
 
 local existingBase64Decode = base64_decode
 
