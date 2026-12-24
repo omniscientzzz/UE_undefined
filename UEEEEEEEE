@@ -1,4 +1,5 @@
 -- Hello from milkyboy
+getgenv().__ue_pending = os.clock(); -- tells LxY that UE is on its way; cleared once built
 if not game:IsLoaded() then
     game.Loaded:Wait();
 end;
@@ -715,8 +716,8 @@ end
 --==========================================================================
 do
 local _genv = type(getgenv) == "function" and getgenv() or getfenv(0)
-if not rawget(_genv, "__lxy_passive_guard") then
-rawset(_genv, "__lxy_passive_guard", true)
+if not rawget(_genv, "__ue_passive_guard") then
+rawset(_genv, "__ue_passive_guard", true)
 rawset(_genv, "SecureMode", true)
 
 local _newcclosure = type(newcclosure) == "function" and newcclosure or function(f) return f end
@@ -969,7 +970,7 @@ end)
 -- =====================================================================
 do
     task.spawn(function()
-        while rawget(_genv, "__lxy_passive_guard") do
+        while rawget(_genv, "__ue_passive_guard") do
             task.wait(0.5)
             pcall(function()
                 local sh = _getrenv and rawget(_getrenv(), "shared")
@@ -988,7 +989,7 @@ do
     end)
 
     task.spawn(function()
-        while rawget(_genv, "__lxy_passive_guard") do
+        while rawget(_genv, "__ue_passive_guard") do
             task.wait(5)
             pcall(function()
                 local gs = workspace:FindFirstChild("ZenithGroundSpoof")
@@ -1014,7 +1015,7 @@ end
 -- =====================================================================
 task.spawn(function()
     for _ = 1, 5 do
-        if not rawget(_genv, "__lxy_passive_guard") then break end
+        if not rawget(_genv, "__ue_passive_guard") then break end
         task.wait(2)
         pcall(function()
             if KH_ACB then
@@ -1048,7 +1049,7 @@ do
     if ok3 or ((type(err3) == "string") and string.match(err3, ":(%d+)[:\r\n]")) then all = false end
 end
 
-end -- if not __lxy_passive_guard
+end -- if not __ue_passive_guard
 end -- do
 
 -- =====================================================================
@@ -31740,6 +31741,7 @@ __ueYield()
             end
             pcall(queue_on_teleport, [==[
 if type(isfile) == "function" and not isfile("LOAD_PERSISTENT") then return end
+getgenv().__ue_pending = os.clock()
 local Players = game:GetService("Players")
 if not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end
 repeat task.wait(0.25) until Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerScripts")
@@ -31775,7 +31777,7 @@ if chunk then pcall(chunk) end
                 end
                 writefile(
                     'autoexec/fake_enhancements.lua',
-                    'local canCheck = type(isfile) == "function";\n\t\tif canCheck and not isfile("LOAD_PERSISTENT") then return end;\n\t\tif canCheck and isfile("LOAD_SILENTLY") then SILENT = true end;\n\t\tlocal Players = game:GetService("Players");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild("PlayerScripts");\n\t\ttask.wait(0.5);\n\t\tif canCheck and isfile("UE_undefined.lua") then local localChunk = (loadstring or load)(readfile("UE_undefined.lua")); if localChunk then pcall(localChunk) return end end;\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE");\n\t\tif not okFetch or type(source) ~= "string" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t'
+                    'local canCheck = type(isfile) == "function";\n\t\tif canCheck and not isfile("LOAD_PERSISTENT") then return end;\n\t\tgetgenv().__ue_pending = os.clock();\n\t\tif canCheck and isfile("LOAD_SILENTLY") then SILENT = true end;\n\t\tlocal Players = game:GetService("Players");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild("PlayerScripts");\n\t\ttask.wait(0.5);\n\t\tif canCheck and isfile("UE_undefined.lua") then local localChunk = (loadstring or load)(readfile("UE_undefined.lua")); if localChunk then pcall(localChunk) return end end;\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE");\n\t\tif not okFetch or type(source) ~= "string" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t'
                 )
 
                 if getgenv().__fe_queue_loader then
@@ -65423,7 +65425,7 @@ __ueYield()
                   localSlot1_100 = localSlot1_100.LoadAutoloadConfig
                   localSlot1_100(sharedSlot1_101.current)
                   getfenv().Library.ScreenGui.Enabled = true; if not getfenv().SILENT and not getfenv().Library.Toggled then getfenv().task.spawn(getfenv().Library.Toggle) end
-getgenv().__ue_loading = nil
+getgenv().__ue_loading = nil; getgenv().__ue_pending = nil
                   localSlot1_100 = localSlot1_36
                   sharedSlot1_101.current = "impending doom"
                   localSlot1_100(sharedSlot1_101.current)
