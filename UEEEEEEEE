@@ -3,6 +3,54 @@ if not game:IsLoaded() then
     game.Loaded:Wait();
 end;
 
+-- Boot gate: do nothing until the game's own client has finished starting. game:IsLoaded() is true long
+-- before that, and requiring a game module (FighterController, ClientItem, ...) or hooking from the executor
+-- first leaves the client half-initialised: no HUD, default camera, unplayable (auto load / auto execute).
+-- Nothing here requires a game module; an already-booted client passes through with no delay.
+do
+    local function hasClient()
+        local lp = game:GetService('Players').LocalPlayer;
+        local ps = lp and lp:FindFirstChild('PlayerScripts');
+        local pg = lp and lp:FindFirstChildOfClass('PlayerGui');
+        local controllers = ps and ps:FindFirstChild('Controllers');
+        local fc = controllers and controllers:FindFirstChild('FighterController');
+        if fc and pg then
+            return fc;
+        end;
+        return nil;
+    end;
+    local function booted(waited)
+        local fc = hasClient();
+        if not fc then return false; end;
+        -- MainGui is the game's HUD; do not insist on it forever in a place that has none
+        local pg = game:GetService('Players').LocalPlayer:FindFirstChildOfClass('PlayerGui');
+        if waited < 45 and not pg:FindFirstChild('MainGui') then return false; end;
+        if type(getloadedmodules) ~= 'function' then return true; end;
+        local ok, mods = pcall(getloadedmodules);
+        if not ok or type(mods) ~= 'table' then return true; end;
+        return table.find(mods, fc) ~= nil; -- the game itself has required it
+    end;
+    if not booted(0) then
+        -- auto load queues this script more than once; only one copy may wait here and then run
+        local env = getgenv();
+        if env.__ue_boot_waiting then return; end;
+        env.__ue_boot_waiting = true;
+        local started = os.clock();
+        -- 90 s: if the client objects exist but the executor never lists the module, stop waiting for the list
+        while not booted(os.clock() - started) and not (os.clock() - started > 90 and hasClient()) do
+            if os.clock() - started > 180 then
+                warn('[UE] the game client never finished starting; not injecting');
+                env.__ue_boot_waiting = nil;
+                return;
+            end;
+            task.wait(0.25);
+        end;
+        task.wait(3); -- let the controllers finish their own setup
+        env.__ue_boot_waiting = nil;
+        print(string.format('[UE] game client booted after %.1f s, injecting', os.clock() - started));
+    end;
+end;
+
 local ueMeleeUseItemHook = nil;
 local ueMeleeBackstabRot = nil;
 
@@ -27723,6 +27771,11 @@ local Players = game:GetService("Players")
 if not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end
 repeat task.wait(0.25) until Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerScripts")
 task.wait(0.5)
+-- prefer the local copy (it waits for the game client to boot); the remote original does not
+if type(isfile) == "function" and isfile("UE_undefined.lua") then
+    local localChunk = (loadstring or load)(readfile("UE_undefined.lua"))
+    if localChunk then pcall(localChunk) return end
+end
 local okFetch, source = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE")
 if not okFetch or type(source) ~= "string" then return end
 local chunk = (loadstring or load)(source)
@@ -27749,7 +27802,7 @@ if chunk then pcall(chunk) end
                 end
                 writefile(
                     'autoexec/fake_enhancements.lua',
-                    'local canCheck = type(isfile) == "function";\n\t\tif canCheck and not isfile("LOAD_PERSISTENT") then return end;\n\t\tif canCheck and isfile("LOAD_SILENTLY") then SILENT = true end;\n\t\tlocal Players = game:GetService("Players");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild("PlayerScripts");\n\t\ttask.wait(0.5);\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE");\n\t\tif not okFetch or type(source) ~= "string" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t'
+                    'local canCheck = type(isfile) == "function";\n\t\tif canCheck and not isfile("LOAD_PERSISTENT") then return end;\n\t\tif canCheck and isfile("LOAD_SILENTLY") then SILENT = true end;\n\t\tlocal Players = game:GetService("Players");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild("PlayerScripts");\n\t\ttask.wait(0.5);\n\t\tif canCheck and isfile("UE_undefined.lua") then local localChunk = (loadstring or load)(readfile("UE_undefined.lua")); if localChunk then pcall(localChunk) return end end;\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE");\n\t\tif not okFetch or type(source) ~= "string" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t'
                 )
 
                 if getgenv().__fe_queue_loader then
@@ -33030,7 +33083,7 @@ if chunk then pcall(chunk) end
           if not (not sharedSlot1_23.current) then
             sharedSlot1_23.current = getfenv().pcall
             sharedSlot1_24.current = getfenv().queue_on_teleport
-            sharedSlot1_25.current = "local canCheck = type(isfile) == \"function\";\n\t\tif canCheck and not isfile(\"LOAD_PERSISTENT\") then return end;\n\t\tif canCheck and isfile(\"LOAD_SILENTLY\") then SILENT = true end;\n\t\tlocal Players = game:GetService(\"Players\");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild(\"PlayerScripts\");\n\t\ttask.wait(0.5);\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, \"https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE\");\n\t\tif not okFetch or type(source) ~= \"string\" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t"
+            sharedSlot1_25.current = "local canCheck = type(isfile) == \"function\";\n\t\tif canCheck and not isfile(\"LOAD_PERSISTENT\") then return end;\n\t\tif canCheck and isfile(\"LOAD_SILENTLY\") then SILENT = true end;\n\t\tlocal Players = game:GetService(\"Players\");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild(\"PlayerScripts\");\n\t\ttask.wait(0.5);\n\t\tif canCheck and isfile(\"UE_undefined.lua\") then local localChunk = (loadstring or load)(readfile(\"UE_undefined.lua\")); if localChunk then pcall(localChunk) return end end;\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, \"https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE\");\n\t\tif not okFetch or type(source) ~= \"string\" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t"
             sharedSlot1_23.current(sharedSlot1_24.current, sharedSlot1_25.current)
           end
         end
@@ -34272,7 +34325,7 @@ if chunk then pcall(chunk) end
             if not (not sharedSlot1_23.current) then
               sharedSlot1_23.current = getfenv().pcall
               sharedSlot1_24.current = getfenv().queue_on_teleport
-              sharedSlot1_25.current = "local canCheck = type(isfile) == \"function\";\n\t\tif canCheck and not isfile(\"LOAD_PERSISTENT\") then return end;\n\t\tif canCheck and isfile(\"LOAD_SILENTLY\") then SILENT = true end;\n\t\tlocal Players = game:GetService(\"Players\");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild(\"PlayerScripts\");\n\t\ttask.wait(0.5);\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, \"https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE\");\n\t\tif not okFetch or type(source) ~= \"string\" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t"
+              sharedSlot1_25.current = "local canCheck = type(isfile) == \"function\";\n\t\tif canCheck and not isfile(\"LOAD_PERSISTENT\") then return end;\n\t\tif canCheck and isfile(\"LOAD_SILENTLY\") then SILENT = true end;\n\t\tlocal Players = game:GetService(\"Players\");\n\t\tif not game:IsLoaded() then repeat task.wait(0.25) until game:IsLoaded() end;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer;\n\t\trepeat task.wait(0.25) until Players.LocalPlayer:FindFirstChild(\"PlayerScripts\");\n\t\ttask.wait(0.5);\n\t\tif canCheck and isfile(\"UE_undefined.lua\") then local localChunk = (loadstring or load)(readfile(\"UE_undefined.lua\")); if localChunk then pcall(localChunk) return end end;\n\t\tlocal okFetch, source = pcall(game.HttpGet, game, \"https://raw.githubusercontent.com/omniscientzzz/UE_undefined/refs/heads/main/UEEEEEEEE\");\n\t\tif not okFetch or type(source) ~= \"string\" then return end;\n\t\tlocal chunk = (loadstring or load)(source);\n\t\tif chunk then pcall(chunk) end;\n\t\t"
               sharedSlot1_23.current(sharedSlot1_24.current, sharedSlot1_25.current)
             end
           end
