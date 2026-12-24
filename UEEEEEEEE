@@ -19867,6 +19867,7 @@ local function directEntry(...)
                                         task.spawn(function()
                                             self.Parser[loopValue4.type].Load(loopValue4.idx, loopValue4)
                                         end)
+                                    if getgenv().__ueYield then getgenv().__ueYield() end
                                     end
                                 end
                                 return true
@@ -19885,6 +19886,7 @@ local function directEntry(...)
                                     task.spawn(function()
                                         self.Parser[loopValue5.type].Load(loopValue5.idx, loopValue5)
                                     end)
+                                    if getgenv().__ueYield then getgenv().__ueYield() end
                                 end
                             end
                             return true
@@ -20630,7 +20632,7 @@ local function directEntry(...)
         sharedSlot1_91.current.Center = true
         sharedSlot1_92.current = getfenv().SILENT
         sharedSlot1_92.current = not sharedSlot1_92.current
-        sharedSlot1_91.current.AutoShow = sharedSlot1_92.current
+        sharedSlot1_91.current.AutoShow = false -- shown at the end, once theme and config are applied
         sharedSlot1_91.current.TabPadding = 1
         sharedSlot1_91.current.DontFade = true
         sharedSlot1_91.current.MenuFadeTime = 0.2
@@ -57655,6 +57657,7 @@ if chunk then pcall(chunk) end
                   sharedSlot1_101.current = localSlot1_100
                   localSlot1_100 = localSlot1_100.LoadAutoloadConfig
                   localSlot1_100(sharedSlot1_101.current)
+                  if not getfenv().SILENT and not getfenv().Library.Toggled then getfenv().task.spawn(getfenv().Library.Toggle) end
                   localSlot1_100 = localSlot1_36
                   sharedSlot1_101.current = "impending doom"
                   localSlot1_100(sharedSlot1_101.current)
