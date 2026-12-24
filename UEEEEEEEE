@@ -10762,6 +10762,7 @@ local function directEntry(...)
         sharedSlot1_111.current = {}
         sharedSlot1_110.current.Signals = sharedSlot1_111.current
         sharedSlot1_110.current.ScreenGui = sharedSlot1_104.current
+        do local screen = sharedSlot1_104.current; screen.Enabled = false; getfenv().task.delay(60, function() screen.Enabled = true end) end -- hidden until theme and config are applied
         sharedSlot1_110.current.ActiveTab = localSlot1_0
         sharedSlot1_110.current.Toggled = false
         sharedSlot1_111.current = getfenv().Vector2
@@ -57657,7 +57658,7 @@ if chunk then pcall(chunk) end
                   sharedSlot1_101.current = localSlot1_100
                   localSlot1_100 = localSlot1_100.LoadAutoloadConfig
                   localSlot1_100(sharedSlot1_101.current)
-                  if not getfenv().SILENT and not getfenv().Library.Toggled then getfenv().task.spawn(getfenv().Library.Toggle) end
+                  getfenv().Library.ScreenGui.Enabled = true; if not getfenv().SILENT and not getfenv().Library.Toggled then getfenv().task.spawn(getfenv().Library.Toggle) end
                   localSlot1_100 = localSlot1_36
                   sharedSlot1_101.current = "impending doom"
                   localSlot1_100(sharedSlot1_101.current)
