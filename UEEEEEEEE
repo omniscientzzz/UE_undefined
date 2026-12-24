@@ -1067,11 +1067,9 @@ if not rawget(_fpsGenv, "__lxy_fps") then
 
     local disabled = {}  -- [effect]=true, turned off
     local texSaved = {}  -- [Decal/Texture]=Transparency
-    local rfSaved  = {}  -- [MeshPart]=RenderFidelity
     local matSaved = {}  -- [BasePart]=Material
     local saved = {}
     local addedConn = nil
-    local PERF = Enum.RenderFidelity.Performance
     local PLASTIC = Enum.Material.Plastic
 
     -- Per-instance strip. Gameplay-safe: it only cheapens how the world is
@@ -1092,13 +1090,6 @@ if not rawget(_fpsGenv, "__lxy_fps") then
                 end
             end)
             return
-        end
-        if cls == "MeshPart" then
-            pcall(function()
-                if rfSaved[inst] == nil and inst.RenderFidelity ~= PERF then
-                    rfSaved[inst] = inst.RenderFidelity; inst.RenderFidelity = PERF
-                end
-            end)
         end
         local isBase = false
         pcall(function() isBase = inst:IsA("BasePart") end)
@@ -1150,9 +1141,8 @@ if not rawget(_fpsGenv, "__lxy_fps") then
         end
         for inst in pairs(disabled) do pcall(function() inst.Enabled = true end) end
         for inst, v in pairs(texSaved) do pcall(function() inst.Transparency = v end) end
-        for inst, v in pairs(rfSaved)  do pcall(function() inst.RenderFidelity = v end) end
         for inst, v in pairs(matSaved) do pcall(function() inst.Material = v end) end
-        disabled, texSaved, rfSaved, matSaved = {}, {}, {}, {}
+        disabled, texSaved, matSaved = {}, {}, {}
         saved = {}
     end
 
