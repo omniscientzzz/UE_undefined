@@ -892,30 +892,10 @@ end
 -- =====================================================================
 --  __namecall hook — MELEE ONLY (no AC blocking)
 -- =====================================================================
-local _origNamecall
-do
-    local mt = _getrawmt(game)
-    local targetNc = rawget(mt, "__namecall")
-    if type(targetNc) == "function" and type(hookmetamethod) == "function" then
-        _origNamecall = targetNc
-
-        local hookedNc = _newcclosure(function(self, ...)
-            local method = _getncm()
-            if method == "FireServer" then
-                local meleeHook = rawget(_genv, "__ueMeleeUseItemHook") or ueMeleeUseItemHook
-                if type(meleeHook) == "function" then
-                    local okM, modified, a1, a2, a3, a4 = pcall(meleeHook, self, ...)
-                    if okM and modified then
-                        return _origNamecall(self, a1, a2, a3, a4)
-                    end
-                end
-            end
-            return _origNamecall(self, ...)
-        end)
-
-        _origNamecall = hookmetamethod(game, "__namecall", hookedNc)
-    end
-end
+-- __namecall hook removed to match LxY's transparent guard (no metatable hooks).
+-- Manual melee interception is handled by the ClientItem.Input proxy (installInputHook).
+local _origNamecall = nil
+pcall(function() rawset(_genv, "__ue_build", "nohook-v1") end)
 
 -- =====================================================================
 --  LPH_CRASH guard
@@ -34252,12 +34232,34 @@ __ueYield()
                     end
                 end
 
+                local function uninstallViewHooks()
+                    if jointsHooked then
+                        if jointsOrig ~= nil and type(jointsMod) == "table" then
+                            pcall(rawset, jointsMod, "Update", jointsOrig)
+                        end
+                        jointsHooked = false
+                        jointsOrig = nil
+                    end
+                    if hooksInstalled then
+                        if repLoopFn and repUpIdx and repUpOrig then
+                            pcall(debug.setupvalue, repLoopFn, repUpIdx, repUpOrig)
+                        end
+                        hooksInstalled = false
+                        repLoopFn, repUpIdx, repUpOrig = nil, nil, nil
+                    end
+                end
+
                 local function setBackstabRot(rot)
                     local prev = activeBackstabRot
                     activeBackstabRot = rot
                     ueMeleeBackstabRot = rot
                     if type(gEnv) == "table" then
                         pcall(rawset, gEnv, "__ueMeleeBackstabRot", rot)
+                    end
+                    if rot ~= nil and prev == nil then
+                        installViewHooks()
+                    elseif rot == nil and prev ~= nil then
+                        uninstallViewHooks()
                     end
                     if rot ~= nil then
                         restorePending = false
@@ -34348,7 +34350,6 @@ __ueYield()
                 end
 
                 local function sendBackstabView(rootPart, fighter, flushNow)
-                    installViewHooks()
                     local yaw = enemyBackstabYaw(fighter, rootPart)
                     local rot = Vector2.new(0, yaw)
                     setBackstabRot(rot)
@@ -34631,8 +34632,25 @@ __ueYield()
                     end
                 end
 
-                pcall(installViewHooks)
-                pcall(installInputHook)
+                local function uninstallInputHook()
+                    if inputHookRestore ~= nil then
+                        pcall(function()
+                            inputHookRestore.Tbl[inputHookRestore.Key] = inputHookRestore.Orig
+                        end)
+                        inputHookRestore = nil
+                    end
+                end
+
+                local function meleeEnhancementsOn()
+                    local T = Toggles
+                    return (T.melee_extend_range and T.melee_extend_range.Value == true)
+                        or (T.melee_always_backstab and T.melee_always_backstab.Value == true)
+                        or (T.melee_extend_heavy_duration and T.melee_extend_heavy_duration.Value == true)
+                        or (T.melee_counter_stab and T.melee_counter_stab.Value == true)
+                        or (T.melee_aura_enabled and T.melee_aura_enabled.Value == true
+                            and ((T.melee_aura_quick_melee and T.melee_aura_quick_melee.Value == true)
+                                or (T.melee_aura_backstab and T.melee_aura_backstab.Value == true)))
+                end
 
                 local nextCounterStab, counterWindowUntil, counterNextResend = 0, 0, 0
                 local nextMeleeAura, auraWindowUntil, auraNextResend, nextQuickAura = 0, 0, 0, 0
@@ -34869,8 +34887,12 @@ __ueYield()
                         end
                         return
                     end
-                    if inputHookRestore == nil then
-                        pcall(installInputHook)
+                    if meleeEnhancementsOn() then
+                        if inputHookRestore == nil then
+                            pcall(installInputHook)
+                        end
+                    elseif inputHookRestore ~= nil then
+                        uninstallInputHook()
                     end
                     local now = os.clock()
                     if now >= nextWatchScan then
