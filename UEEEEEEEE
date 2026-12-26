@@ -32468,28 +32468,10 @@ __ueYield()
             local spoofBadgeHooked
             local spoofBadgePrevious
             local function spoofBadgeSync()
-                local hook = getfenv().hookmetamethod
-                if type(hook) ~= "function" then
-                    return
-                end
-                local wanted = spoofToggle("spoof_verified_badge")
-                if wanted and not spoofBadgeHooked then
-                    spoofBadgePrevious = hook(game, "__index", spoofWrap(function(self, key)
-                        if self == spoofPlayer and key == "HasVerifiedBadge" then
-                            return true
-                        end
-                        if spoofBadgePrevious then
-                            return spoofBadgePrevious(self, key)
-                        end
-                    end))
-                    spoofBadgeHooked = true
-                elseif not wanted and spoofBadgeHooked then
-                    if spoofBadgePrevious then
-                        pcall(hook, game, "__index", spoofBadgePrevious)
-                    end
-                    spoofBadgeHooked = nil
-                    spoofBadgePrevious = nil
-                end
+                -- verified-badge spoof disabled: it required hookmetamethod(game,"__index"),
+                -- a game-metatable hook the AC can fingerprint. Removed to match LxY read-only
+                -- guard profile; no game metamethod is touched here.
+                return
             end
             local spoofApplyLabels
             local spoofConnectionLabel
